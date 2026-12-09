@@ -16,4 +16,3 @@ use crate::vec::Vector;
 
 use hashbrown::{hash_set::Entry, HashSet};
 use rayon::prelude::*;
-use seq_macro::seq;

@@ -4,7 +4,7 @@ use super::*;
 // MAIN SEARCH LOGIC
 // -----------------------------------------------------------------------------
 
-fn find_variables_and_literals(cn: &mut Vec<Expr>, n: usize) {
+pub fn find_variables_and_literals(cn: &mut Vec<Expr>, n: usize) {
     for (i, input) in INPUTS.iter().enumerate() {
         if n == input.name.len() {
             cn.push(Expr::variable(i, Vector::from_slice(input.vec)));
@@ -24,7 +24,7 @@ fn find_variables_and_literals(cn: &mut Vec<Expr>, n: usize) {
     }
 }
 
-fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut HashSetCache) {
+pub fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut HashSetCache) {
     let mut idx = 0;
     let start_ptr = cn.as_ptr();
     while idx < cn.len() {
@@ -110,6 +110,8 @@ pub fn find_expressions_multithread(
     let mut cn: Vec<Expr>;
 
     if Matcher::MAX_BUCKET_SIZE.is_some() {
+        let cache_indices = build_cache_indices(cache, Matcher::EXACT_GOAL);
+        let cache_indices = &cache_indices;
         cn = (1..n.saturating_sub(MIN_BINARY_OP_LEN))
             .into_par_iter()
             .flat_map(|k| {
@@ -120,6 +122,7 @@ pub fn find_expressions_multithread(
                         find_binary_expressions_bucketed::<false>(
                             &mut cn,
                             cache,
+                            cache_indices,
                             hashset_cache,
                             n,
                             k,
@@ -143,6 +146,7 @@ pub fn find_expressions_multithread(
                     find_parens_expressions_bucketed(
                         &mut cn,
                         cache,
+                        cache_indices,
                         hashset_cache,
                         n,
                         bucket,
@@ -160,6 +164,7 @@ pub fn find_expressions_multithread(
                         find_unary_expressions_bucketed(
                             &mut cn,
                             cache,
+                            cache_indices,
                             hashset_cache,
                             n,
                             bucket,
@@ -211,11 +216,13 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
     find_variables_and_literals(&mut cn, n);
 
     if Matcher::MAX_BUCKET_SIZE.is_some() {
+        let cache_indices = build_cache_indices(cache, Matcher::EXACT_GOAL && n + 1 >= MAX_LENGTH);
         for k in 1..n.saturating_sub(MIN_BINARY_OP_LEN) {
             for (bucket, out0) in iter_buckets(&cache[k]) {
                 find_binary_expressions_bucketed::<false>(
                     &mut cn,
                     cache,
+                    &cache_indices,
                     hashset_cache,
                     n,
                     k,
@@ -230,6 +237,7 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
                 find_parens_expressions_bucketed(
                     &mut cn,
                     cache,
+                    &cache_indices,
                     hashset_cache,
                     n,
                     bucket,
@@ -244,6 +252,7 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
                 find_unary_expressions_bucketed(
                     &mut cn,
                     cache,
+                    &cache_indices,
                     hashset_cache,
                     n,
                     bucket,
@@ -265,24 +274,44 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
     add_to_cache(cn, cache, hashset_cache);
 }
 
-pub fn find_expressions_inverse(cache: &Cache, hashset_cache: &HashSetCache) {
-    let goal_vec = Vector::from_slice(GOAL);
-    cache.par_iter().for_each(|level| {
-        level.exprs.par_iter().for_each(|er| {
-            seq!(idx in 0..100 {
-                if let (Some(&op_idx), Some(op)) = (OP_BINARY_INDEX_TABLE.get(idx), BINARY_OPERATORS.get(idx)) {
-                    if let Some(output) = op.vec_apply_inverse(er.output.clone(), &goal_vec) {
+macro_rules! gen_inverse_search {
+    ($([$idx:expr => $Op:ty]),* $(,)?) => {
+        #[inline(always)]
+        #[allow(unused_variables)]
+        fn find_expressions_inverse_one(
+            er: &Expr,
+            goal_vec: &Vector,
+            hashset_cache: &HashSetCache,
+        ) {
+            $(
+                if const { <$Op as BinaryOpSpec>::HAS_INVERSE } {
+                    if let Some(output) = vec_apply_inverse_bin::<$Op>(er.output.clone(), goal_vec) {
                         if let Some(el) = hashset_cache.get(&output) {
                             let el = el.as_ref();
-                            if op.can_apply(el, er)
-                                && el.var_count.iter().zip(er.var_count.iter()).zip(INPUTS.iter())
-                                    .all(|((&l, &r), i)| l + r >= i.min_uses && l + r <= i.max_uses) {
-                                println!("{el}{op_idx}{er}");
+                            if can_apply_bin::<$Op>(el, er)
+                                && el
+                                    .var_count
+                                    .iter()
+                                    .zip(er.var_count.iter())
+                                    .zip(INPUTS.iter())
+                                    .all(|((&l, &r), i)| l + r >= i.min_uses && l + r <= i.max_uses)
+                            {
+                                println!("{el}{}{er}", OP_BINARY_INDEX_TABLE[$idx]);
                             }
                         }
                     }
                 }
-            });
+            )*
+        }
+    };
+}
+crate::params::for_each_binary_op!(gen_inverse_search);
+
+pub fn find_expressions_inverse(cache: &Cache, hashset_cache: &HashSetCache) {
+    let goal_vec = Vector::from_slice(GOAL);
+    cache.par_iter().for_each(|level| {
+        level.exprs.par_iter().for_each(|er| {
+            find_expressions_inverse_one(er, &goal_vec, hashset_cache);
         });
     });
 }

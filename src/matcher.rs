@@ -8,6 +8,12 @@ use crate::{
 /// The Match trait provides default implementation for a simple matcher.
 /// A custom matcher in params.rs can override any constants or methods.
 pub trait Match: Sized {
+    /// Set to `true` (default) when `match_one(i, o)` only accepts `o == GOAL[i]`.
+    /// Enables algebraic `out0` hash probing and `IS_BINARY_ONLY` leaf pruning.
+    /// Set to `false` when using a custom matcher (and implement `GpuMatcher`
+    /// in `src/gpu/matcher.rs` if using GPU acceleration).
+    const EXACT_GOAL: bool = true;
+
     /// Evaluate leaf candidates one output at a time, short-circuiting on the
     /// first output that fails `match_one`, instead of materializing the whole
     /// output `Vector` (and `Expr`) first.

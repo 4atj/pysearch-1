@@ -1,4 +1,6 @@
 mod expr;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod matcher;
 mod operator;
 mod search;
@@ -8,8 +10,12 @@ mod vec;
 mod params;
 
 use expr::Expr;
+#[cfg(feature = "gpu")]
+use gpu::{check_gpu_supported, GpuSearchContext};
 use operator::MIN_BINARY_OP_LEN;
 use params::*;
+#[cfg(feature = "gpu")]
+use search::{add_to_cache, find_variables_and_literals};
 use search::{
     find_expressions, find_expressions_inverse, find_expressions_multithread, Cache, CacheLevel,
     HashSetCache,
@@ -63,8 +69,47 @@ fn validate_input() {
     }
 }
 
+fn run_cpu_level(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: usize) {
+    if n >= MIN_MULTITHREAD_LENGTH {
+        find_expressions_multithread(cache, hashset_cache, n);
+    } else {
+        find_expressions(cache, hashset_cache, n);
+    }
+}
+
 fn main() {
     validate_input();
+
+    #[cfg(feature = "gpu")]
+    {
+        println!("GPU compilation: ENABLED");
+        #[cfg(feature = "cuda")]
+        println!("Backend: CUDA");
+        #[cfg(feature = "vulkan")]
+        println!("Backend: Vulkan");
+        #[cfg(feature = "metal")]
+        println!("Backend: Metal");
+        #[cfg(feature = "hip")]
+        println!("Backend: HIP");
+        #[cfg(not(any(
+            feature = "cuda",
+            feature = "vulkan",
+            feature = "hip",
+            feature = "metal"
+        )))]
+        compile_error!(
+            "The 'gpu' feature was enabled without a backend. Please choose one: \
+                --features cuda, --features vulkan, --features hip, or --features metal"
+        );
+        if let Err(err) = check_gpu_supported() {
+            eprintln!("GPU support check failed: {err}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        println!("GPU compilation: DISABLED (Running pure CPU)");
+    }
 
     let mut cache: Cache = vec![CacheLevel {
         exprs: Vec::new(),
@@ -76,6 +121,9 @@ fn main() {
     println!("sizeof(Expr) = {}", std::mem::size_of::<Expr>());
     let start = Instant::now();
 
+    #[cfg(feature = "gpu")]
+    let mut gpu_ctx: Option<GpuSearchContext> = None;
+
     for n in 1..=MAX_LENGTH {
         match n {
             0..=MAX_CACHE_LENGTH | MAX_LENGTH => println!("Finding length {n}..."),
@@ -84,10 +132,35 @@ fn main() {
 
         let layer_start = Instant::now();
 
-        if n >= MIN_MULTITHREAD_LENGTH {
-            find_expressions_multithread(&mut cache, &mut hashset_cache, n);
+        if n <= MAX_CACHE_LENGTH {
+            run_cpu_level(&mut cache, &mut hashset_cache, n);
         } else {
-            find_expressions(&mut cache, &mut hashset_cache, n);
+            #[cfg(feature = "gpu")]
+            {
+                let ctx = gpu_ctx.as_mut().unwrap_or_else(|| {
+                    eprintln!("GPU context was not initialized");
+                    std::process::exit(1);
+                });
+                if let Err(err) = ctx.search_root_len(&cache, n) {
+                    eprintln!("GPU search failed at length {n}: {err}");
+                    std::process::exit(1);
+                }
+                let mut cn = Vec::new();
+                find_variables_and_literals(&mut cn, n);
+                add_to_cache(cn, &mut cache, &mut hashset_cache);
+                if !cache[n].exprs.is_empty() {
+                    if let Err(err) = ctx.upload_cache_level(&cache, n) {
+                        eprintln!("Failed to upload cache level {n} to GPU: {err}");
+                        std::process::exit(1);
+                    }
+                    if let Err(err) = ctx.upload_global_hash(&cache, &hashset_cache) {
+                        eprintln!("Failed to upload global hash at length {n} to GPU: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            run_cpu_level(&mut cache, &mut hashset_cache, n);
         }
 
         let count = cache[n].exprs.len();
@@ -107,6 +180,17 @@ fn main() {
             find_expressions_inverse(&cache, &hashset_cache);
             let time = inverse_start.elapsed();
             println!("Explored expressions with invertible operators in {time:?}\n");
+        }
+
+        #[cfg(feature = "gpu")]
+        if n == MAX_CACHE_LENGTH {
+            match GpuSearchContext::new(&cache, &hashset_cache) {
+                Ok(ctx) => gpu_ctx = Some(ctx),
+                Err(err) => {
+                    eprintln!("Failed to initialize GPU: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
     println!();

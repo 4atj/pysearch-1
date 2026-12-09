@@ -1,5 +1,8 @@
 use crate::{matcher::Match, operator::*};
 
+#[cfg(feature = "gpu")]
+use cubecl::prelude::*;
+
 pub type Num = i32;
 
 pub struct Input {
@@ -9,7 +12,7 @@ pub struct Input {
     pub max_uses: u8,
 }
 
-// Test input: map bytes of "pysea" to 1,2,3,4,5. Should find 1^7&n*n>>4 at length 10
+// Test input: map bytes of "pysearch" to 1,2,3,4,5,6,7,8. Should find 5*(79^n-n*n)%9 at length 14
 pub const INPUTS: &[Input] = &[Input {
     name: "n",
     vec: &[
@@ -18,6 +21,9 @@ pub const INPUTS: &[Input] = &[Input {
         b's' as i32,
         b'e' as i32,
         b'a' as i32,
+        b'r' as i32,
+        b'c' as i32,
+        b'h' as i32,
     ],
     min_uses: 1,
     max_uses: 255,
@@ -26,6 +32,11 @@ pub const INPUTS: &[Input] = &[Input {
 pub struct Matcher {}
 
 impl Match for Matcher {
+    // Set to `false` if `match_one(i, o)` can accept values != `GOAL[i]`.
+    // const EXACT_GOAL: bool = false;
+    // const MATCH_1BY1: bool = true;
+    // const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
+
     fn new() -> Self {
         Self {}
     }
@@ -37,59 +48,96 @@ impl Match for Matcher {
     }
 }
 
-pub const GOAL: &[Num] = &[1, 2, 3, 4, 5];
+/// GPU counterpart to `Matcher` (only compiled with `--features gpu`).
+#[cfg(feature = "gpu")]
+#[derive(CubeType)]
+pub struct GpuMatcher {}
 
-pub const MAX_LENGTH: usize = 10;
-pub const MAX_CACHE_LENGTH: usize = 5;
+#[cfg(feature = "gpu")]
+#[cube]
+impl GpuMatcher {
+    pub fn new() -> GpuMatcher {
+        GpuMatcher {}
+    }
+
+    pub fn match_one(&mut self, _index: usize, output: Num, goal_val: Num) -> bool {
+        output == goal_val
+    }
+
+    pub fn match_all(&mut self, output: &mut Array<Num>, goal: &[Num]) -> bool {
+        let mut ok = true;
+        if comptime!(crate::gpu::UNROLL_GOAL_ARRAYS) {
+            #[unroll]
+            for d in 0usize..comptime!(GOAL.len()) {
+                if ok && !self.match_one(d, output[d], goal[d]) {
+                    ok = false;
+                }
+            }
+        } else {
+            let mut d = 0usize;
+            while ok && d < comptime!(GOAL.len()) {
+                if !self.match_one(d, output[d], goal[d]) {
+                    ok = false;
+                }
+                d += 1usize;
+            }
+        }
+        ok
+    }
+}
+
+pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
+
+pub const MAX_LENGTH: usize = 14;
+/// Recommended: `MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU
+pub const MAX_CACHE_LENGTH: usize = 9;
 pub const MIN_MULTITHREAD_LENGTH: usize = MAX_CACHE_LENGTH + 1;
 pub const LITERALS: &[Num] = &[];
 /// If not 0, include all numbers in 1..=MAX_LITERAL in addition to LITERALS.
 pub const MAX_LITERAL: Num = 99;
 
-#[rustfmt::skip]
-pub const BINARY_OPERATORS: &[BinaryOp] = &[
-    OP_OR,
-    OP_SPACE_OR,
-    OP_OR_SPACE,
-    // OP_SPACE_OR_SPACE,
-    // OP_OR_SYMBOL,
-    // OP_OR_LOGICAL,
-    // OP_AND,
-    // OP_SPACE_AND,
-    // OP_AND_SPACE,
-    // OP_SPACE_AND_SPACE,
-    // OP_AND_SYMBOL,
-    // OP_AND_LOGICAL,
-    OP_LT,
-    OP_LE,
-    // OP_GT,
-    // OP_GE,
-    // OP_EQ,
-    // OP_NE,
-    OP_BIT_OR,
-    OP_BIT_XOR,
-    OP_BIT_AND,
-    OP_BIT_SHL,
-    OP_BIT_SHR,
-    // OP_BIT_SHL_WRAP,
-    // OP_BIT_SHR_WRAP,
-    OP_ADD,
-    OP_SUB,
-    OP_MUL,
-    OP_MOD_FLOOR,
-    OP_DIV_FLOOR,
-    // OP_MOD_TRUNC,
-    // OP_DIV_TRUNC,
-    // OP_GCD,
-    OP_EXP,
-];
+crate::define_binary_operators! {
+    OpOr,
+    OpSpaceOr,
+    OpOrSpace,
+    // OpSpaceOrSpace,
+    // OpOrSymbol,
+    // OpOrLogical,
+    // OpAnd,
+    // OpSpaceAnd,
+    // OpAndSpace,
+    // OpSpaceAndSpace,
+    // OpAndSymbol,
+    // OpAndLogical,
+    OpLt,
+    OpLe,
+    // OpGt,
+    // OpGe,
+    // OpEq,
+    // OpNe,
+    OpBitOr,
+    OpBitXor,
+    OpBitAnd,
+    OpBitShl,
+    OpBitShr,
+    // OpBitShlWrap,
+    // OpBitShrWrap,
+    OpAdd,
+    OpSub,
+    OpMul,
+    OpModFloor,
+    OpDivFloor,
+    // OpModTrunc,
+    // OpDivTrunc,
+    // OpGcd,
+    OpExp,
+}
 
-#[rustfmt::skip]
-pub const UNARY_OPERATORS: &[UnaryOp] = &[
-    OP_BIT_NEG,
-    OP_NEG,
-    // OP_NOT,
-];
+crate::define_unary_operators! {
+    OpBitNeg,
+    OpNeg,
+    // OpNot,
+}
 
 /// If set, e.g. to `Some(-159236)`, this arbitrary number is chosen to represent errors.
 /// That is, pysearch will pretend 1/0 = -159236, and -159236 * 2 = -159236, and so on.

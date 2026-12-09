@@ -63,40 +63,94 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
 }
 
 #[inline(always)]
-fn find_binary_operators_single(
+fn visit_single_binary_op<Op: BinaryOpSpec>(
     cn: &mut Vec<Expr>,
     cache: &Cache,
     hashset_cache: &HashSetCache,
     n: usize,
     el: &Expr,
     er: &Expr,
-    op_len: usize,
+    var_count: VarCount,
+    op_idx: OpIndex,
 ) {
-    if er.is_literal() && el.is_literal() {
+    if const { Matcher::EXACT_GOAL && !GOAL_IS_BINARY && Op::IS_BINARY_ONLY }
+        && is_leaf_expr(op_idx, n)
+    {
         return;
     }
-    let Some(var_count) = add_var_counts(el.var_count, er.var_count, n) else {
-        return;
-    };
-    seq!(idx in 0..100 {
-        if let (Some(&op_idx), Some(op)) = (OP_BINARY_INDEX_TABLE.get(idx), BINARY_OPERATORS.get(idx)) {
-            if op.name.len() == op_len && op.can_apply(el, er) {
-                if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
-                    if Matcher::match_binary_1by1(el, er, op_idx, op) {
-                        println!("{el}{op_idx}{er}");
-                    }
-                } else if let Some(output) = op.vec_apply(el.output.clone(), &er.output) {
-                    save(
+    if can_apply_bin::<Op>(el, er) {
+        if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
+            let op_def = const { BinaryOp::of::<Op>() };
+            if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
+                println!("{el}{op_idx}{er}");
+            }
+        } else if let Some(output) = vec_apply_bin::<Op>(el.output.clone(), &er.output) {
+            save(
+                cn,
+                Expr::bin(el.into(), er.into(), op_idx, var_count, output),
+                n,
+                cache,
+                hashset_cache,
+            );
+        }
+    }
+}
+
+macro_rules! gen_single_bin {
+    ($([$idx:expr => $Op:ty]),* $(,)?) => {
+        #[inline(always)]
+        #[allow(unused_variables)]
+        fn find_binary_operators_single<const OP_LEN: usize>(
+            cn: &mut Vec<Expr>,
+            cache: &Cache,
+            hashset_cache: &HashSetCache,
+            n: usize,
+            el: &Expr,
+            er: &Expr,
+        ) {
+            if er.is_literal() && el.is_literal() {
+                return;
+            }
+            let Some(var_count) = add_var_counts(el.var_count, er.var_count, n) else {
+                return;
+            };
+            $(
+                if const { <$Op as BinaryOpSpec>::NAME.len() == OP_LEN } {
+                    visit_single_binary_op::<$Op>(
                         cn,
-                        Expr::bin(el.into(), er.into(), op_idx, var_count, output),
-                        n,
                         cache,
                         hashset_cache,
+                        n,
+                        el,
+                        er,
+                        var_count,
+                        OP_BINARY_INDEX_TABLE[$idx],
                     );
                 }
-            }
+            )*
         }
-    });
+    };
+}
+crate::params::for_each_binary_op!(gen_single_bin);
+
+#[inline(always)]
+fn find_binary_expressions_single_for_len<const BI_DIRECTIONAL: bool, const OP_LEN: usize>(
+    cn: &mut Vec<Expr>,
+    cache: &Cache,
+    hashset_cache: &HashSetCache,
+    n: usize,
+    k: usize,
+    e_fixed: &Expr,
+) {
+    if const { (BINARY_OP_LEN_MASK & (1u16 << OP_LEN)) == 0 } || n <= k + OP_LEN {
+        return;
+    }
+    for e_other in &cache[n - k - OP_LEN].exprs {
+        if BI_DIRECTIONAL {
+            find_binary_operators_single::<OP_LEN>(cn, cache, hashset_cache, n, e_fixed, e_other);
+        }
+        find_binary_operators_single::<OP_LEN>(cn, cache, hashset_cache, n, e_other, e_fixed);
+    }
 }
 
 pub fn find_binary_expressions_single<const BI_DIRECTIONAL: bool>(
@@ -107,50 +161,111 @@ pub fn find_binary_expressions_single<const BI_DIRECTIONAL: bool>(
     k: usize,
     e_fixed: &Expr,
 ) {
-    seq!(op_len in 0..=5 {
-        if n <= k + op_len {
-            return;
-        }
-        for e_other in &cache[n - k - op_len].exprs {
-            if BI_DIRECTIONAL {
-                find_binary_operators_single(cn, cache, hashset_cache, n, e_fixed, e_other, op_len);
-            }
-            find_binary_operators_single(cn, cache, hashset_cache, n, e_other, e_fixed, op_len);
-        }
-    });
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 0>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 1>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 2>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 3>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 4>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
+    find_binary_expressions_single_for_len::<BI_DIRECTIONAL, 5>(
+        cn,
+        cache,
+        hashset_cache,
+        n,
+        k,
+        e_fixed,
+    );
 }
 
 #[inline(always)]
-fn find_unary_operators_single(
+fn visit_single_unary_op<Op: UnaryOpSpec>(
     cn: &mut Vec<Expr>,
     cache: &Cache,
     hashset_cache: &HashSetCache,
     n: usize,
     er: &Expr,
+    op_idx: OpIndex,
 ) {
-    if !can_use_required_vars(er.var_count, n) {
-        return;
-    }
-    seq!(idx in 0..10 {
-        if let (Some(&op_idx), Some(op)) = (OP_UNARY_INDEX_TABLE.get(idx), UNARY_OPERATORS.get(idx)) {
-            if op.can_apply(er) {
-                if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
-                    if Matcher::match_unary_1by1(er, op_idx, op) {
-                        println!("{op_idx}{er}");
-                    }
-                } else {
-                    save(
-                        cn,
-                        Expr::unary(er, op_idx, op.vec_apply(er.output.clone())),
-                        n,
-                        cache,
-                        hashset_cache,
-                    );
-                }
+    if can_apply_unary::<Op>(er) {
+        if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
+            let op_def = const { UnaryOp::of::<Op>() };
+            if Matcher::match_unary_1by1(er, op_idx, &op_def) {
+                println!("{op_idx}{er}");
             }
+        } else {
+            save(
+                cn,
+                Expr::unary(er, op_idx, vec_apply_unary::<Op>(er.output.clone())),
+                n,
+                cache,
+                hashset_cache,
+            );
         }
-    });
+    }
 }
+
+macro_rules! gen_single_unary {
+    ($([$idx:expr => $Op:ty]),* $(,)?) => {
+        #[inline(always)]
+        #[allow(unused_variables)]
+        fn find_unary_operators_single(
+            cn: &mut Vec<Expr>,
+            cache: &Cache,
+            hashset_cache: &HashSetCache,
+            n: usize,
+            er: &Expr,
+        ) {
+            if !can_use_required_vars(er.var_count, n) {
+                return;
+            }
+            $(
+                visit_single_unary_op::<$Op>(
+                    cn,
+                    cache,
+                    hashset_cache,
+                    n,
+                    er,
+                    OP_UNARY_INDEX_TABLE[$idx],
+                );
+            )*
+        }
+    };
+}
+crate::params::for_each_unary_op!(gen_single_unary);
 
 pub fn find_unary_expressions_single(
     cn: &mut Vec<Expr>,
