@@ -4,7 +4,7 @@ use cubecl::server::Handle;
 use super::{kernels::*, ops::*, GpuSearchContext, MAX_GRID_X};
 use crate::params::{Num, MAX_LENGTH};
 
-const MAX_PAIRS_PER_BATCH: u64 = 134_217_728;
+const MAX_PAIRS_PER_BATCH: u64 = 67_108_864;
 const MIN_ASYNC_PAIRS: u64 = 1_024;
 const DIRECT_SAFE_PAIR_MIN: u64 = 16_384;
 const MASK_CHUNK_BITS: u32 = 16;
@@ -50,7 +50,8 @@ impl GpuSearchContext {
 
         let (o_dims, o_meta, o_vc, o_base, o_stride, o_gbase) =
             self.src_args(is_root, outer_lvl_or_len);
-        let addr = self.addr_type_for(&[&self.all_cache_out_dims, &o_dims]);
+        let addr =
+            self.addr_type_for(&[&self.all_cache_out_dims, &o_dims, &self.d_frontier_traces]);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
         if leaf_mask != 0 {
@@ -195,7 +196,8 @@ impl GpuSearchContext {
         }
         let (l_dims, l_meta, l_vc, l_base, l_stride, l_gbase) =
             self.src_args(is_root, left_lvl_or_len);
-        let addr = self.addr_type_for(&[&self.all_cache_out_dims, &l_dims]);
+        let addr =
+            self.addr_type_for(&[&self.all_cache_out_dims, &l_dims, &self.d_frontier_traces]);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
         let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary);
 
@@ -423,7 +425,7 @@ impl GpuSearchContext {
         self.zero_u32(&self.d_cand_count);
         let (_, l_meta, l_vc, _, _, l_gbase) = self.src_args(is_root, left_lvl_or_len);
         let right = self.cache_levels[right_lvl].as_ref().unwrap();
-        let addr = self.addr_type_for(&[&l_meta, &right.meta]);
+        let addr = self.addr_type_for(&[&l_meta, &l_vc, &right.meta, &right.var_counts]);
         let flags = pack_kernel_flags(is_root, false, false, false, false);
 
         unsafe {
@@ -468,7 +470,13 @@ impl GpuSearchContext {
             self.src_args(is_root, left_lvl_or_len);
         let right = self.cache_levels[right_lvl].as_ref().unwrap();
         let dst = self.frontiers[target_len].as_ref().unwrap();
-        let addr = self.addr_type_for(&[&self.all_cache_out_dims, &l_dims, &dst.out_dims]);
+        let addr = self.addr_type_for(&[
+            &self.all_cache_out_dims,
+            &l_dims,
+            &dst.out_dims,
+            &self.d_frontier_traces,
+            &self.d_global_hash,
+        ]);
         let cube_count = Self::grid_1d(batch_l as u64 * batch_r as u64);
         let cube_dim = CubeDim::new_1d(BLOCK_SIZE as u32);
         let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false);
@@ -541,7 +549,8 @@ impl GpuSearchContext {
             if self.unary_leaf_mask == 0 {
                 return Ok(());
             }
-            let addr = self.addr_type_for(&[&self.all_cache_out_dims, &s_dims]);
+            let addr =
+                self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
             let flags = pack_kernel_flags(is_root, false, two_step, false, self.goal_is_binary);
             unsafe {
                 k_unary_leaf::launch_unchecked(
@@ -605,7 +614,8 @@ impl GpuSearchContext {
             self.src_args(is_root, src_lvl_or_len);
 
         if target_len + 1 == MAX_LENGTH {
-            let addr = self.addr_type_for(&[&self.all_cache_out_dims, &s_dims]);
+            let addr =
+                self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
             let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary);
             unsafe {
                 k_parens_unary_leaf::launch_unchecked(
@@ -685,7 +695,13 @@ impl GpuSearchContext {
             };
             let batch = (src_count - pos).min((free_slots / fanout).max(1) as usize);
             let dst = self.frontiers[target_len].as_ref().unwrap();
-            let addr = self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &dst.out_dims]);
+            let addr = self.addr_type_for(&[
+                &self.all_cache_out_dims,
+                &s_dims,
+                &dst.out_dims,
+                &self.d_frontier_traces,
+                &self.d_global_hash,
+            ]);
 
             unsafe {
                 if is_parens {

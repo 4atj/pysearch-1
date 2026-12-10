@@ -319,13 +319,7 @@ impl GpuBinaryOp for OpBitShr {
     fn gpu_outer_dim_ok(_b: bool, _xo: Num, _g: Num) -> bool {
         gpu_true()
     }
-    fn gpu_tile_can_skip(
-        is_backward: bool,
-        _f: Num,
-        _g: Num,
-        _mn: Num,
-        b_max: Num,
-    ) -> bool {
+    fn gpu_tile_can_skip(is_backward: bool, _f: Num, _g: Num, _mn: Num, b_max: Num) -> bool {
         let mut skip = false;
         if !is_backward {
             skip = b_max < Num::from_int(0);

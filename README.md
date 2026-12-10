@@ -33,10 +33,12 @@ In `src/main.rs` you can change the `#[path = "params.rs"]` attribute to manage 
 
 ### GPU Tuning
 
-Set `PYSEARCH_VRAM_BUDGET_MB` (default `3072`) to control how much VRAM is allocated to GPU DFS frontier buffers:
+Optional GPU memory environment variables:
+- `PYSEARCH_VRAM_BUDGET_MB`: Total VRAM budget in MiB for GPU buffers (cache, hash tables, traces, and DFS frontier buffers), capped at the device's reported memory. Defaults to 90% of device memory (required only if the device does not report `max_memory`).
+- `PYSEARCH_MAX_BUFFER_MB`: Maximum size in MiB for any single GPU buffer (e.g., frontier `out_dims` or shared trace buffer). Auto-detected up to `1024` MiB by default.
 
 ```sh
-PYSEARCH_VRAM_BUDGET_MB=6144 cargo run --release --features cuda
+PYSEARCH_VRAM_BUDGET_MB=4096 cargo run --release --features cuda
 ```
 
 See `src/gpu/README.md` for kernel and buffer tuning constants.

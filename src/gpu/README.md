@@ -1,6 +1,6 @@
 # `src/gpu/`
 
-CubeCL GPU search backend (compiled with `--features gpu` and one backend feature: `cuda`, `vulkan`, `hip`, or `metal`).
+CubeCL GPU search backend (compiled with one backend feature: `cuda`, `vulkan`, `hip`, or `metal`).
 
 Handles uncached root lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` via GPU breadth/depth-first frontier streaming while keeping cached levels `1..=MAX_CACHE_LENGTH` on CPU and uploading a compact SoA representation to VRAM.
 

@@ -33,11 +33,7 @@ pub use ops::UNROLL_GOAL_ARRAYS;
 
 const MAX_GRID_X: u32 = 65_535;
 const MAX_OP_LEN: usize = MAX_BINARY_OP_LEN + 1;
-
-const DEFAULT_VRAM_BUDGET_MB: usize = 3072;
-const MIN_FRONTIER_CAP: usize = 131_072;
-const MAX_FRONTIER_CAP: usize = 33_554_432;
-const MAX_PRELEAF_FRONTIER_CAP: usize = 67_108_864;
+const DEFAULT_MAX_BUFFER_MB: u64 = 1024;
 const SWAP_OUTER_INNER_THRESHOLD: usize = 8_192;
 
 const MODE_NONLEAF: usize = 0;
@@ -144,8 +140,243 @@ pub struct GpuSearchContext {
 }
 
 impl GpuSearchContext {
+    fn discover_max_buffer_bytes(client: &Client, upper_limit: u64) -> u64 {
+        let min_probe: u64 = 16 * 1024 * 1024;
+        let upper = upper_limit.max(min_probe);
+
+        let can_alloc = |bytes: u64| -> bool {
+            let Ok(sz) = usize::try_from(bytes) else {
+                return false;
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let h = client.empty(sz);
+                drop(h);
+            }))
+            .is_ok()
+        };
+
+        if can_alloc(upper) {
+            return upper;
+        }
+
+        let mut lo = min_probe;
+        while lo > 1024 * 1024 && !can_alloc(lo) {
+            lo /= 2;
+        }
+        if !can_alloc(lo) {
+            return lo;
+        }
+
+        let mut hi = upper;
+        let granularity = 16 * 1024 * 1024;
+        while hi.saturating_sub(lo) > granularity {
+            let mid = lo + (hi - lo) / 2;
+            let probe = ((mid / granularity) * granularity).max(lo + granularity);
+            if probe >= hi {
+                break;
+            }
+            if can_alloc(probe) {
+                lo = probe;
+            } else {
+                hi = probe;
+            }
+        }
+        lo
+    }
+
+    fn static_vram_bytes(&self) -> u64 {
+        let mut total = self.d_goal.size()
+            + self.dummy_num.size()
+            + self.all_cache_out_dims.size()
+            + self.d_cache_lvl_info.size()
+            + self.d_trace_bases.size()
+            + self.d_hash_bloom.size()
+            + self.d_global_hash.size()
+            + self.d_matches.size()
+            + self.d_match_count.size()
+            + self.d_cand_count.size();
+
+        for cl in self.cache_levels.iter().flatten() {
+            total += cl.meta.size()
+                + cl.var_counts.size()
+                + cl.bkt_out0.size()
+                + cl.bkt_ranges.size()
+                + cl.scan_bkt_out0.size()
+                + cl.scan_bkt_ranges.size()
+                + cl.out0_hash.size();
+        }
+        total
+    }
+
+    fn first_lvl_max_items(&self, first_lvl: usize) -> u64 {
+        let mut total = 0u64;
+        let max_k = first_lvl.saturating_sub(MIN_BINARY_OP_LEN);
+        for k in 1..max_k {
+            let k_cnt = self
+                .cache_levels
+                .get(k)
+                .and_then(|c| c.as_ref())
+                .map_or(0, |c| c.count) as u64;
+            if k_cnt == 0 {
+                continue;
+            }
+            for op_len in 0..MAX_OP_LEN {
+                if first_lvl <= k + op_len {
+                    continue;
+                }
+                let r_len = first_lvl - k - op_len;
+                if r_len < 1 || r_len >= MAX_GPU_LEVELS {
+                    continue;
+                }
+                let r_cnt = self.cache_levels[r_len].as_ref().map_or(0, |c| c.count) as u64;
+                if r_cnt == 0 {
+                    continue;
+                }
+                let n_ops = self.op_mask(op_len, first_lvl, false, false).count_ones() as u64;
+                total = total.saturating_add(k_cnt.saturating_mul(r_cnt).saturating_mul(n_ops));
+            }
+        }
+        if first_lvl >= 4 && !Self::is_leaf_parens(first_lvl) && first_lvl - 2 < MAX_GPU_LEVELS {
+            let cnt = self.cache_levels[first_lvl - 2]
+                .as_ref()
+                .map_or(0, |c| c.count) as u64;
+            total = total.saturating_add(cnt);
+        }
+        if first_lvl >= 2 && first_lvl + 1 < MAX_LENGTH && first_lvl - 1 < MAX_GPU_LEVELS {
+            let cnt = self.cache_levels[first_lvl - 1]
+                .as_ref()
+                .map_or(0, |c| c.count) as u64;
+            let n_u = self.unary_all_mask.count_ones() as u64;
+            total = total.saturating_add(cnt.saturating_mul(n_u));
+        }
+        total
+    }
+
+    fn plan_frontier_caps(
+        n_lvls: usize,
+        frontier_budget: u64,
+        max_single_buf_bytes: u64,
+        first_lvl_upper: u64,
+    ) -> Result<Vec<usize>, String> {
+        let per_item_out_dims = (GOAL_LEN * std::mem::size_of::<Num>()) as u64;
+        let per_item_level = per_item_out_dims
+            + std::mem::size_of::<u32>() as u64
+            + std::mem::size_of::<u64>() as u64;
+        let per_item_traces = (TRACE_WORDS * std::mem::size_of::<u32>()) as u64;
+        let per_item_total = per_item_level + per_item_traces;
+
+        let max_slots_by_vram = frontier_budget.saturating_sub(per_item_traces) / per_item_total;
+        let max_slots_by_trace_buf = (max_single_buf_bytes / per_item_traces)
+            .saturating_sub(1)
+            .min((u32::MAX as u64).saturating_sub(1));
+
+        let max_buf_per_item = per_item_out_dims.max(std::mem::size_of::<u64>() as u64);
+        let max_cap_per_lvl = (max_single_buf_bytes / max_buf_per_item)
+            .min((u32::MAX as u64) / 2)
+            .min(usize::MAX as u64) as usize;
+
+        if max_cap_per_lvl < BLOCK_SIZE {
+            return Err("max_single_buf_bytes is too small for a single frontier block".into());
+        }
+
+        let total_slots = max_slots_by_vram
+            .min(max_slots_by_trace_buf)
+            .min((n_lvls as u64).saturating_mul(max_cap_per_lvl as u64))
+            .min(usize::MAX as u64) as usize;
+
+        if total_slots < n_lvls * BLOCK_SIZE {
+            return Err(format!(
+                "Insufficient VRAM budget for {n_lvls} frontier levels ({frontier_budget} bytes available)"
+            ));
+        }
+
+        let mut upper = vec![max_cap_per_lvl; n_lvls];
+        let first_need = ((first_lvl_upper.saturating_mul(17) / 16).saturating_add(2048))
+            .max(BLOCK_SIZE as u64)
+            .min(max_cap_per_lvl as u64) as usize;
+        upper[0] = upper[0].min(first_need);
+
+        let desired_floor = (total_slots / (n_lvls * 4)).clamp(BLOCK_SIZE, 262_144);
+        let mut caps: Vec<usize> = (0..n_lvls).map(|i| desired_floor.min(upper[i])).collect();
+        let mut remaining = total_slots.saturating_sub(caps.iter().sum::<usize>());
+
+        let weights: Vec<f64> = (0..n_lvls).map(|i| 3.0_f64.powi(i as i32)).collect();
+        while remaining > 0 {
+            let active_weight: f64 = (0..n_lvls)
+                .filter(|&i| caps[i] < upper[i])
+                .map(|i| weights[i])
+                .sum();
+            if active_weight <= 0.0 {
+                break;
+            }
+            let mut added_any = 0usize;
+            let snapshot = remaining;
+            for i in 0..n_lvls {
+                if caps[i] >= upper[i] {
+                    continue;
+                }
+                let share = ((snapshot as f64) * (weights[i] / active_weight)).floor() as usize;
+                let add = share.min(upper[i] - caps[i]).min(remaining);
+                caps[i] += add;
+                remaining -= add;
+                added_any += add;
+            }
+            if added_any == 0 {
+                for i in (0..n_lvls).rev() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if caps[i] < upper[i] {
+                        let add = (upper[i] - caps[i]).min(remaining);
+                        caps[i] += add;
+                        remaining -= add;
+                    }
+                }
+                break;
+            }
+        }
+
+        for (i, c) in caps.iter_mut().enumerate() {
+            let aligned = (*c / BLOCK_SIZE) * BLOCK_SIZE;
+            *c = aligned.max(BLOCK_SIZE.min(upper[i]));
+        }
+        Ok(caps)
+    }
+
     pub fn new(cache: &Cache, hashset_cache: &HashSetCache) -> Result<Self, String> {
         let client = active_client()?;
+
+        let dev_max = client.properties().memory.max_memory().filter(|&m| m > 0);
+
+        let user_limit = std::env::var("PYSEARCH_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024));
+
+        let target_vram_budget = match (user_limit, dev_max) {
+            (Some(u), Some(d)) => u.min(d),
+            (Some(u), None) => u,
+            (None, Some(d)) => (d as u128 * 90 / 100) as u64,
+            (None, None) => {
+                return Err(
+                    "Device does not report max_memory; set PYSEARCH_VRAM_BUDGET_MB".into(),
+                );
+            }
+        };
+
+        let max_buf_ceiling = DEFAULT_MAX_BUFFER_MB.saturating_mul(1024 * 1024);
+        let max_single_buf_bytes = match std::env::var("PYSEARCH_MAX_BUFFER_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+        {
+            Some(mb) => mb.saturating_mul(1024 * 1024).min(target_vram_budget),
+            None => {
+                Self::discover_max_buffer_bytes(&client, target_vram_budget.min(max_buf_ceiling))
+                    .min(max_buf_ceiling)
+            }
+        };
 
         let goal_is_binary = !Matcher::EXACT_GOAL
             || GOAL
@@ -201,59 +432,7 @@ impl GpuSearchContext {
 
         let d_goal = client.create_from_slice(Num::as_bytes(GOAL));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
-
-        let first_lvl = MAX_CACHE_LENGTH + 1;
-        let end_lvl = MAX_LENGTH.saturating_sub(1);
-
-        let mut frontiers: Vec<Option<FrontierLevelGpu>> =
-            (0..MAX_GPU_LEVELS).map(|_| None).collect();
-        let mut trace_bases = vec![0u32; MAX_GPU_LEVELS];
-        let mut total_trace_slots = 1usize;
-
-        if end_lvl > first_lvl {
-            let budget_mb: usize = std::env::var("PYSEARCH_VRAM_BUDGET_MB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_VRAM_BUDGET_MB);
-            let budget = budget_mb.saturating_mul(1024 * 1024);
-            let per_item = GOAL_LEN * std::mem::size_of::<Num>()
-                + std::mem::size_of::<u32>()
-                + std::mem::size_of::<u64>()
-                + TRACE_WORDS * std::mem::size_of::<u32>();
-
-            let n_lvls = end_lvl - first_lvl;
-            let total_weight: usize = (0..n_lvls).map(|idx| 1usize << idx.min(4)).sum();
-            let unit_cap = (budget / (per_item * total_weight)).max(MIN_FRONTIER_CAP);
-
-            for idx in 0..n_lvls {
-                let lvl = first_lvl + idx;
-                let max_cap = if lvl + 2 == MAX_LENGTH {
-                    MAX_PRELEAF_FRONTIER_CAP
-                } else {
-                    MAX_FRONTIER_CAP
-                };
-                let cap = (unit_cap * (1usize << idx.min(4))).clamp(MIN_FRONTIER_CAP, max_cap);
-                let flush_threshold = if lvl + 2 == MAX_LENGTH {
-                    cap - cap / 16
-                } else {
-                    (cap * 7) / 8
-                };
-                trace_bases[lvl] = total_trace_slots as u32;
-                total_trace_slots += cap;
-
-                frontiers[lvl] = Some(FrontierLevelGpu {
-                    cap,
-                    flush_threshold,
-                    trace_base: trace_bases[lvl] as usize,
-                    out_dims: client.empty(GOAL_LEN * cap * std::mem::size_of::<Num>()),
-                    meta: client.empty(cap * std::mem::size_of::<u32>()),
-                    var_counts: client.empty(cap * std::mem::size_of::<u64>()),
-                    d_count: client.create_from_slice(u32::as_bytes(&[0u32])),
-                    h_count: 0,
-                    h_upper: 0,
-                });
-            }
-        }
+        let trace_bases = vec![0u32; MAX_GPU_LEVELS];
 
         let mut ctx = Self {
             client: client.clone(),
@@ -268,9 +447,8 @@ impl GpuSearchContext {
             d_cache_lvl_info: client.empty(MAX_GPU_LEVELS * 2 * std::mem::size_of::<u64>()),
             flat_cache: Vec::new(),
             level_global_base: vec![0; MAX_LENGTH + 1],
-            frontiers,
-            d_frontier_traces: client
-                .empty(total_trace_slots * TRACE_WORDS * std::mem::size_of::<u32>()),
+            frontiers: (0..MAX_GPU_LEVELS).map(|_| None).collect(),
+            d_frontier_traces: client.empty(TRACE_WORDS * std::mem::size_of::<u32>()),
             d_trace_bases: client.create_from_slice(u32::as_bytes(&trace_bases)),
             d_hash_bloom: client.empty(std::mem::size_of::<u32>()),
             bloom_word_mask: 0,
@@ -286,6 +464,51 @@ impl GpuSearchContext {
         }
         ctx.rebuild_cache_out_dims(cache);
         ctx.upload_global_hash(cache, hashset_cache)?;
+
+        let first_lvl = MAX_CACHE_LENGTH + 1;
+        let end_lvl = MAX_LENGTH.saturating_sub(1);
+        if end_lvl > first_lvl {
+            let static_bytes = ctx.static_vram_bytes();
+            let frontier_budget = target_vram_budget.saturating_sub(static_bytes);
+            let n_lvls = end_lvl - first_lvl;
+            let first_upper = ctx.first_lvl_max_items(first_lvl);
+
+            let caps = Self::plan_frontier_caps(
+                n_lvls,
+                frontier_budget,
+                max_single_buf_bytes,
+                first_upper,
+            )?;
+
+            let mut trace_bases = vec![0u32; MAX_GPU_LEVELS];
+            let mut total_trace_slots = 1usize;
+
+            for (idx, &cap) in caps.iter().enumerate() {
+                let lvl = first_lvl + idx;
+                let tail_reserve = (cap / 16).clamp(1, 2_097_152).min(cap / 2);
+                let flush_threshold = cap.saturating_sub(tail_reserve).max(1);
+
+                trace_bases[lvl] = total_trace_slots as u32;
+                total_trace_slots += cap;
+
+                ctx.frontiers[lvl] = Some(FrontierLevelGpu {
+                    cap,
+                    flush_threshold,
+                    trace_base: trace_bases[lvl] as usize,
+                    out_dims: client.empty(GOAL_LEN * cap * std::mem::size_of::<Num>()),
+                    meta: client.empty(cap * std::mem::size_of::<u32>()),
+                    var_counts: client.empty(cap * std::mem::size_of::<u64>()),
+                    d_count: client.create_from_slice(u32::as_bytes(&[0u32])),
+                    h_count: 0,
+                    h_upper: 0,
+                });
+            }
+
+            ctx.d_frontier_traces =
+                client.empty(total_trace_slots * TRACE_WORDS * std::mem::size_of::<u32>());
+            ctx.d_trace_bases = client.create_from_slice(u32::as_bytes(&trace_bases));
+        }
+
         Ok(ctx)
     }
 

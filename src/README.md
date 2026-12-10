@@ -17,4 +17,4 @@ Core crate entry point, expression representation, matching interface, and searc
 
 - [`operator/`](operator/README.md) — operator definitions, precedence/associativity rules, and `out0` solvers
 - [`search/`](search/README.md) — CPU search engine
-- [`gpu/`](gpu/README.md) — CubeCL GPU search engine (`--features gpu`)
+- [`gpu/`](gpu/README.md) — CubeCL GPU search engine

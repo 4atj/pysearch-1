@@ -16,19 +16,9 @@ pub trait GpuBinaryOp: 'static + Send + Sync {
     fn gpu_apply_raw(l: Num, r: Num) -> BinResult;
     fn gpu_solve_out0(is_backward: bool, fixed: Num, goal0: Num) -> SolvedTargets;
     fn gpu_outer_dim_ok(is_backward: bool, xo: Num, g: Num) -> bool;
-    fn gpu_tile_can_skip(
-        is_backward: bool,
-        fixed: Num,
-        goal0: Num,
-        b_min: Num,
-        b_max: Num,
-    ) -> bool;
-    fn gpu_tile_early_break(
-        is_backward: bool,
-        outer_out0: Num,
-        goal0: Num,
-        b0: Num,
-    ) -> bool;
+    fn gpu_tile_can_skip(is_backward: bool, fixed: Num, goal0: Num, b_min: Num, b_max: Num)
+        -> bool;
+    fn gpu_tile_early_break(is_backward: bool, outer_out0: Num, goal0: Num, b0: Num) -> bool;
     fn gpu_shift_matches(fixed: Num, shift: u32, goal0: Num) -> bool;
 }
 

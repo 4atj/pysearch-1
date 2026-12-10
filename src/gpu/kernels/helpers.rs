@@ -520,10 +520,18 @@ pub(super) fn check_leaf_bucket(
                     let l_is_f = if is_backward { false } else { !is_root };
                     let r_is_f = if is_backward { !is_root } else { false };
                     let lb = if is_backward { inner_base } else { outer_base };
-                    let ls = if is_backward { inner_count } else { outer_stride };
+                    let ls = if is_backward {
+                        inner_count
+                    } else {
+                        outer_stride
+                    };
                     let li = if is_backward { j } else { outer_idx };
                     let rb = if is_backward { outer_base } else { inner_base };
-                    let rs = if is_backward { outer_stride } else { inner_count };
+                    let rs = if is_backward {
+                        outer_stride
+                    } else {
+                        inner_count
+                    };
                     let ri = if is_backward { outer_idx } else { j };
                     let ok_tail = check_bin_tail_match(
                         op_pos,

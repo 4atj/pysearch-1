@@ -48,7 +48,7 @@ impl Match for Matcher {
     }
 }
 
-/// GPU counterpart to `Matcher` (only compiled with `--features gpu`).
+/// GPU counterpart to `Matcher`.
 #[cfg(feature = "gpu")]
 #[derive(CubeType)]
 pub struct GpuMatcher {}
