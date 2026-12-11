@@ -223,6 +223,132 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
+        fn dispatch_flat_leaf_active(
+            #[comptime] op_mask: u64,
+            is_root: bool,
+            is_bwd: bool,
+            goal0: Num,
+            outer_out0: Num,
+            outer_prec: u8,
+            outer_level_or_len: u32,
+            outer_base: usize,
+            outer_stride: usize,
+            outer_idx: usize,
+            inner_level: u32,
+            cache_out_dims: &[Num],
+            outer_dims: &[Num],
+            goal: &[Num],
+        ) -> u32 {
+            let mut active = 0u32;
+            $(
+                if comptime!((op_mask & (1u64 << ($idx))) != 0u64) {
+                    let bit = comptime!(1u32 << ((op_mask & ((1u64 << ($idx)) - 1u64)).count_ones()));
+                    if outer_prec_can_pass_op(
+                        comptime!($idx),
+                        is_root,
+                        is_bwd,
+                        outer_prec,
+                        outer_level_or_len,
+                        inner_level,
+                    ) {
+                        if comptime!(Matcher::EXACT_GOAL) {
+                            let st = op_solve_out0(comptime!($idx), is_bwd, outer_out0, goal0);
+                            let not_none = st.cls != comptime!(CLS_TARGETS)
+                                || st.n_targets > 0u32
+                                || st.is_shift_inline;
+                            if not_none {
+                                let dim_ok = outer_can_match_all_dims(
+                                    comptime!($idx),
+                                    is_root,
+                                    is_bwd,
+                                    cache_out_dims,
+                                    outer_dims,
+                                    outer_base,
+                                    outer_stride,
+                                    outer_idx,
+                                    goal,
+                                );
+                                if dim_ok {
+                                    active |= bit;
+                                }
+                            }
+                        } else {
+                            active |= bit;
+                        }
+                    }
+                }
+            )*
+            active
+        }
+
+        #[cube]
+        fn dispatch_flat_leaf_eval(
+            #[comptime] op_mask: u64,
+            is_root: bool,
+            is_bwd: bool,
+            goal0: Num,
+            active_mask: u32,
+            outer_out0: Num,
+            outer_meta: u32,
+            outer_vc: u64,
+            outer_id: u32,
+            outer_level_or_len: u32,
+            outer_base: usize,
+            outer_stride: usize,
+            outer_idx: usize,
+            inner_out0: Num,
+            inner_meta: u32,
+            inner_vc: u64,
+            inner_id: u32,
+            inner_base: usize,
+            inner_count: usize,
+            j: usize,
+            cache_out_dims: &[Num],
+            outer_dims: &[Num],
+            goal: &[Num],
+            frontier_traces: &[u32],
+            trace_bases: &[u32],
+            matches: &mut [u32],
+            match_count: &[Atomic<u32>],
+        ) {
+            $(
+                if comptime!((op_mask & (1u64 << ($idx))) != 0u64) {
+                    let bit = comptime!(1u32 << ((op_mask & ((1u64 << ($idx)) - 1u64)).count_ones()));
+                    if (active_mask & bit) != 0u32 {
+                        flat_leaf_eval_op(
+                            comptime!($idx),
+                            is_root,
+                            is_bwd,
+                            goal0,
+                            outer_out0,
+                            outer_meta,
+                            outer_vc,
+                            outer_id,
+                            outer_level_or_len,
+                            outer_base,
+                            outer_stride,
+                            outer_idx,
+                            inner_out0,
+                            inner_meta,
+                            inner_vc,
+                            inner_id,
+                            inner_base,
+                            inner_count,
+                            j,
+                            cache_out_dims,
+                            outer_dims,
+                            goal,
+                            frontier_traces,
+                            trace_bases,
+                            matches,
+                            match_count,
+                        );
+                    }
+                }
+            )*
+        }
+
+        #[cube]
         fn dispatch_preleaf_unary_bin(
             #[comptime] op_mask: u64,
             is_root: bool,
@@ -231,9 +357,11 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             #[comptime] unary_leaf_mask: u64,
             goal0: Num,
             l_meta: u32,
+            l_vc: u64,
             l_id: u32,
             l_out0: Num,
             r_meta: u32,
+            r_vc: u64,
             r_id: u32,
             r0: Num,
             left_level_or_len: u32,
@@ -243,6 +371,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             r_base: usize,
             r_count: usize,
             j: usize,
+            target_len: u32,
             cache_out_dims: &[Num],
             l_dims: &[Num],
             goal: &[Num],
@@ -261,9 +390,11 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
                         unary_leaf_mask,
                         goal0,
                         l_meta,
+                        l_vc,
                         l_id,
                         l_out0,
                         r_meta,
+                        r_vc,
                         r_id,
                         r0,
                         left_level_or_len,
@@ -273,6 +404,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
                         r_base,
                         r_count,
                         j,
+                        target_len,
                         cache_out_dims,
                         l_dims,
                         goal,
@@ -339,10 +471,17 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         #[cube]
         fn dispatch_nonleaf_eval_one(
             #[comptime] op_mask: u64,
+            is_root: bool,
             is_bwd: bool,
             bit: u32,
-            l_vec: &mut Array<Num>,
-            r_vec: &mut Array<Num>,
+            cache_out_dims: &[Num],
+            l_dims: &[Num],
+            l_base: usize,
+            l_stride: usize,
+            l_idx: usize,
+            r_base: usize,
+            r_stride: usize,
+            r_idx: usize,
             out_buf: &mut Array<Num>,
         ) -> NonleafEvalInfo {
             let mut ok = false;
@@ -352,7 +491,20 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
                 if comptime!((op_mask & (1u64 << ($idx))) != 0u64) {
                     let op_bit = comptime!(1u32 << ((op_mask & ((1u64 << ($idx)) - 1u64)).count_ones()));
                     if bit == op_bit {
-                        let info = eval_nonleaf_op_vec(comptime!($idx), is_bwd, l_vec, r_vec, out_buf);
+                        let info = eval_nonleaf_op_vec(
+                            comptime!($idx),
+                            is_root,
+                            is_bwd,
+                            cache_out_dims,
+                            l_dims,
+                            l_base,
+                            l_stride,
+                            l_idx,
+                            r_base,
+                            r_stride,
+                            r_idx,
+                            out_buf,
+                        );
                         ok = info.ok;
                         prec = info.prec;
                         op_idx = info.op_idx;
@@ -467,6 +619,8 @@ pub fn k_bin_leaf_fast(
                     unary_leaf_mask,
                     goal0,
                     outer_out0,
+                    outer_meta,
+                    outer_vc,
                     outer_id,
                     outer_prec,
                     outer_level_or_len,
@@ -708,6 +862,169 @@ pub fn k_bin_leaf_bucket_scan(
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
+pub fn k_bin_leaf_flat(
+    #[comptime] op_mask: u64,
+    flags: u32,
+    cache_out_dims: &[Num],
+    outer_dims: &[Num],
+    outer_meta_buf: &[u32],
+    outer_vc_buf: &[u64],
+    outer_level_or_len: u32,
+    outer_base: usize,
+    outer_stride: usize,
+    outer_count: usize,
+    outer_global_id_base: u32,
+    inner_level: u32,
+    inner_base: usize,
+    inner_count: usize,
+    inner_meta_buf: &[u32],
+    inner_vc_buf: &[u64],
+    inner_global_id_base: u32,
+    items_per_block_y: usize,
+    target_len: u32,
+    goal: &[Num],
+    frontier_traces: &[u32],
+    trace_bases: &[u32],
+    matches: &mut [u32],
+    match_count: &[Atomic<u32>],
+) {
+    let is_root = (flags & comptime!(FLAG_IS_ROOT)) != 0u32;
+    let swap_oi = (flags & comptime!(FLAG_SWAP_OI)) != 0u32;
+    let goal0 = goal[0usize];
+
+    let j_start = (CUBE_POS_Y as usize) * items_per_block_y;
+    let j_end = if j_start + items_per_block_y < inner_count {
+        j_start + items_per_block_y
+    } else {
+        inner_count
+    };
+
+    let mut outer_idx = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let grid_stride_x = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+
+    while outer_idx < outer_count {
+        let outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
+        let outer_meta = outer_meta_buf[outer_idx];
+        let outer_vc = outer_vc_buf[outer_idx];
+        let outer_id = load_src_id(is_root, outer_global_id_base, outer_idx);
+        let outer_prec = meta_prec(outer_meta);
+        let outer_lit = meta_is_literal(outer_meta);
+
+        let mut active_fwd = 0u32;
+        let mut active_bwd = 0u32;
+        for dir in 0u32..2u32 {
+            let is_bwd = dir == 1u32;
+            let need_dir = if is_bwd {
+                !is_root || swap_oi
+            } else {
+                !is_root || !swap_oi
+            };
+            if need_dir {
+                let act = dispatch_flat_leaf_active(
+                    op_mask,
+                    is_root,
+                    is_bwd,
+                    goal0,
+                    outer_out0,
+                    outer_prec,
+                    outer_level_or_len,
+                    outer_base,
+                    outer_stride,
+                    outer_idx,
+                    inner_level,
+                    cache_out_dims,
+                    outer_dims,
+                    goal,
+                );
+                if is_bwd {
+                    active_bwd = act;
+                } else {
+                    active_fwd = act;
+                }
+            }
+        }
+
+        if (active_fwd | active_bwd) != 0u32 {
+            for j in j_start..j_end {
+                let inner_meta = inner_meta_buf[j];
+                if !(outer_lit && meta_is_literal(inner_meta)) {
+                    let inner_vc = inner_vc_buf[j];
+                    let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
+                    if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
+                        let inner_out0 = cache_out_dims[inner_base + j];
+                        let inner_id = inner_global_id_base + u32::cast_from(j);
+                        if active_fwd != 0u32 {
+                            dispatch_flat_leaf_eval(
+                                op_mask,
+                                is_root,
+                                false,
+                                goal0,
+                                active_fwd,
+                                outer_out0,
+                                outer_meta,
+                                outer_vc,
+                                outer_id,
+                                outer_level_or_len,
+                                outer_base,
+                                outer_stride,
+                                outer_idx,
+                                inner_out0,
+                                inner_meta,
+                                inner_vc,
+                                inner_id,
+                                inner_base,
+                                inner_count,
+                                j,
+                                cache_out_dims,
+                                outer_dims,
+                                goal,
+                                frontier_traces,
+                                trace_bases,
+                                matches,
+                                match_count,
+                            );
+                        }
+                        if active_bwd != 0u32 {
+                            dispatch_flat_leaf_eval(
+                                op_mask,
+                                is_root,
+                                true,
+                                goal0,
+                                active_bwd,
+                                outer_out0,
+                                outer_meta,
+                                outer_vc,
+                                outer_id,
+                                outer_level_or_len,
+                                outer_base,
+                                outer_stride,
+                                outer_idx,
+                                inner_out0,
+                                inner_meta,
+                                inner_vc,
+                                inner_id,
+                                inner_base,
+                                inner_count,
+                                j,
+                                cache_out_dims,
+                                outer_dims,
+                                goal,
+                                frontier_traces,
+                                trace_bases,
+                                matches,
+                                match_count,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        outer_idx += grid_stride_x;
+    }
+}
+
+#[cube(launch_unchecked, address_type = "dynamic")]
 pub fn k_bin_preleaf_unary(
     #[comptime] op_mask: u64,
     #[comptime] unary_leaf_mask: u64,
@@ -752,7 +1069,9 @@ pub fn k_bin_preleaf_unary(
         let r_meta = r_meta_buf[j];
 
         if !(meta_is_literal(l_meta) && meta_is_literal(r_meta)) {
-            let vc_res = gpu_add_var_counts(l_vc_buf[i], r_vc_buf[j], target_len);
+            let l_vc = l_vc_buf[i];
+            let r_vc = r_vc_buf[j];
+            let vc_res = gpu_add_var_counts(l_vc, r_vc, target_len);
             if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
                 let l_out0 = load_src_out0(is_root, cache_out_dims, l_dims, l_base, i);
                 let l_id = load_src_id(is_root, l_global_id_base, i);
@@ -769,9 +1088,11 @@ pub fn k_bin_preleaf_unary(
                         unary_leaf_mask,
                         goal0,
                         l_meta,
+                        l_vc,
                         l_id,
                         l_out0,
                         r_meta,
+                        r_vc,
                         r_id,
                         r0,
                         left_level_or_len,
@@ -781,6 +1102,7 @@ pub fn k_bin_preleaf_unary(
                         r_base,
                         r_count,
                         j,
+                        target_len,
                         cache_out_dims,
                         l_dims,
                         goal,
@@ -888,15 +1210,21 @@ fn nonleaf_emit_passes(
     fwd_mask: u32,
     bwd_mask: u32,
     req_vars: bool,
+    l_vc: u64,
+    r_vc: u64,
     vc_val: u64,
     l_meta: u32,
     r_meta: u32,
     l_id: u32,
     r_id: u32,
     left_level_or_len: u32,
+    l_dims: &[Num],
+    l_base: usize,
+    l_stride: usize,
     i: usize,
-    l_vec: &mut Array<Num>,
-    r_vec: &mut Array<Num>,
+    r_base: usize,
+    r_count: usize,
+    j: usize,
     cache_out_dims: &[Num],
     cache_lvl_info: &[u64],
     hash_bloom: &[u32],
@@ -933,37 +1261,66 @@ fn nonleaf_emit_passes(
             let bit = 1u32 << rem.trailing_zeros();
             rem ^= bit;
 
-            let eval = dispatch_nonleaf_eval_one(op_mask, cur_bwd, bit, l_vec, r_vec, &mut out_buf);
+            let eval = dispatch_nonleaf_eval_one(
+                op_mask,
+                is_root,
+                cur_bwd,
+                bit,
+                cache_out_dims,
+                l_dims,
+                l_base,
+                l_stride,
+                i,
+                r_base,
+                r_count,
+                j,
+                &mut out_buf,
+            );
             if eval.ok {
-                if req_vars && gpu_match_vec(&mut out_buf, goal) {
-                    if is_root {
-                        record_root_match(
-                            comptime!(KIND_ROOT_BIN),
-                            eval.op_idx,
-                            l_id,
-                            r_id,
-                            false,
-                            0u8,
-                            matches,
-                            match_count,
-                        );
-                    } else {
-                        let sk = if cur_bwd {
-                            comptime!(KIND_STEP_BIN_L)
+                if req_vars {
+                    let el_meta = if cur_bwd { r_meta } else { l_meta };
+                    let er_meta = if cur_bwd { l_meta } else { r_meta };
+                    let el_vc = if cur_bwd { r_vc } else { l_vc };
+                    let er_vc = if cur_bwd { l_vc } else { r_vc };
+                    if gpu_match_vec(
+                        &mut out_buf,
+                        goal,
+                        true,
+                        eval.op_idx,
+                        el_meta,
+                        er_meta,
+                        el_vc,
+                        er_vc,
+                    ) {
+                        if is_root {
+                            record_root_match(
+                                comptime!(KIND_ROOT_BIN),
+                                eval.op_idx,
+                                l_id,
+                                r_id,
+                                false,
+                                0u8,
+                                matches,
+                                match_count,
+                            );
                         } else {
-                            comptime!(KIND_STEP_BIN_R)
-                        };
-                        record_frontier_match_rw(
-                            left_level_or_len,
-                            u32::cast_from(i),
-                            sk,
-                            eval.op_idx,
-                            r_id,
-                            frontier_traces,
-                            trace_bases,
-                            matches,
-                            match_count,
-                        );
+                            let sk = if cur_bwd {
+                                comptime!(KIND_STEP_BIN_L)
+                            } else {
+                                comptime!(KIND_STEP_BIN_R)
+                            };
+                            record_frontier_match_rw(
+                                left_level_or_len,
+                                u32::cast_from(i),
+                                sk,
+                                eval.op_idx,
+                                r_id,
+                                frontier_traces,
+                                trace_bases,
+                                matches,
+                                match_count,
+                            );
+                        }
                     }
                 }
 
@@ -1072,7 +1429,9 @@ pub fn k_bin_nonleaf_emit(
         let r_meta = r_meta_buf[j];
 
         if !(meta_is_literal(l_meta) && meta_is_literal(r_meta)) {
-            let vc_res = gpu_add_var_counts(l_vc_buf[i], r_vc_buf[j], target_len);
+            let l_vc = l_vc_buf[i];
+            let r_vc = r_vc_buf[j];
+            let vc_res = gpu_add_var_counts(l_vc, r_vc, target_len);
             if vc_res.ok {
                 let req_vars = gpu_uses_required_vars(vc_res.vc);
                 let l_id = load_src_id(is_root, l_global_id_base, i);
@@ -1085,37 +1444,6 @@ pub fn k_bin_nonleaf_emit(
                 }
 
                 if (fwd_mask | bwd_mask) != 0u32 {
-                    let mut l_vec = Array::<Num>::new(comptime!(GOAL_LEN));
-                    let mut r_vec = Array::<Num>::new(comptime!(GOAL_LEN));
-                    if comptime!(UNROLL_GOAL_ARRAYS) {
-                        #[unroll]
-                        for d in 0usize..comptime!(GOAL_LEN) {
-                            l_vec[d] = load_outer_dim(
-                                is_root,
-                                cache_out_dims,
-                                l_dims,
-                                l_base,
-                                l_stride,
-                                i,
-                                d,
-                            );
-                            r_vec[d] = cache_out_dims[r_base + d * r_count + j];
-                        }
-                    } else {
-                        for d in 0usize..comptime!(GOAL_LEN) {
-                            l_vec[d] = load_outer_dim(
-                                is_root,
-                                cache_out_dims,
-                                l_dims,
-                                l_base,
-                                l_stride,
-                                i,
-                                d,
-                            );
-                            r_vec[d] = cache_out_dims[r_base + d * r_count + j];
-                        }
-                    }
-
                     nonleaf_emit_passes(
                         op_mask,
                         is_root,
@@ -1123,15 +1451,21 @@ pub fn k_bin_nonleaf_emit(
                         fwd_mask,
                         bwd_mask,
                         req_vars,
+                        l_vc,
+                        r_vc,
                         vc_res.vc,
                         l_meta,
                         r_meta,
                         l_id,
                         r_id,
                         left_level_or_len,
+                        l_dims,
+                        l_base,
+                        l_stride,
                         i,
-                        &mut l_vec,
-                        &mut r_vec,
+                        r_base,
+                        r_count,
+                        j,
                         cache_out_dims,
                         cache_lvl_info,
                         hash_bloom,

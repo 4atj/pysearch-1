@@ -45,10 +45,13 @@ fn check_unary_or_parens_leaf_match(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    final_op_idx: u8,
+    er_meta: u32,
+    er_vc: u64,
 ) -> bool {
     let mut ok = true;
     let mut m = GpuMatcher::new();
-    if comptime!(Matcher::EXACT_GOAL || Matcher::MATCH_1BY1) {
+    if comptime!(Matcher::EXACT_GOAL || Matcher::MATCH_1BY1 || GPU_BUCKETING) {
         ok = m.match_one(0usize, v0, goal0);
     }
 
@@ -92,6 +95,9 @@ fn check_unary_or_parens_leaf_match(
                     d += 1usize;
                 }
             }
+            if ok {
+                ok = m.match_final(false, final_op_idx, 0u32, er_meta, 0u64, er_vc);
+            }
         } else {
             let mut out_buf = Array::<Num>::new(comptime!(GOAL_LEN));
             out_buf[0usize] = v0;
@@ -123,7 +129,16 @@ fn check_unary_or_parens_leaf_match(
                     out_buf[d] = eval_unary_mode(mode, op1_pos, op2_pos, v);
                 }
             }
-            ok = gpu_match_vec(&mut out_buf, goal);
+            ok = gpu_match_vec(
+                &mut out_buf,
+                goal,
+                false,
+                final_op_idx,
+                0u32,
+                er_meta,
+                0u64,
+                er_vc,
+            );
         }
     }
     ok
@@ -136,6 +151,8 @@ fn check_unary_leaf_step2(
     #[comptime] op2_pos: usize,
     goal0: Num,
     u1_0: Num,
+    src_meta: u32,
+    src_vc: u64,
     src_id: u32,
     src_level_or_len: u32,
     i: usize,
@@ -152,6 +169,14 @@ fn check_unary_leaf_step2(
     let op1_idx = comptime!(OP_UNARY_INDEX_TABLE[op1_pos].raw());
     let op2_idx = comptime!(OP_UNARY_INDEX_TABLE[op2_pos].raw());
     let u2_0 = gpu_unary_apply_(op2_pos, u1_0);
+    let step1_meta = pack_meta(
+        comptime!(UNARY_OPERATORS[op1_pos].prec),
+        op1_idx,
+        false,
+        meta_ok_before_kw(src_meta),
+        true,
+        u8::cast_from(src_level_or_len + 1u32),
+    );
     if check_unary_or_parens_leaf_match(
         is_root,
         UNARY_MODE_TWO,
@@ -165,6 +190,9 @@ fn check_unary_leaf_step2(
         src_base,
         src_stride,
         goal,
+        op2_idx,
+        step1_meta,
+        src_vc,
     ) {
         if is_root {
             record_root_match(
@@ -204,6 +232,8 @@ fn check_unary_leaf_step1(
     #[comptime] op1_pos: usize,
     goal0: Num,
     src_out0: Num,
+    src_meta: u32,
+    src_vc: u64,
     src_id: u32,
     sprec: u8,
     src_level_or_len: u32,
@@ -236,6 +266,9 @@ fn check_unary_leaf_step1(
                 src_base,
                 src_stride,
                 goal,
+                op1_idx,
+                src_meta,
+                src_vc,
             ) {
                 if is_root {
                     record_root_match(
@@ -273,6 +306,8 @@ fn check_unary_leaf_step1(
                 op1_pos,
                 goal0,
                 u1_0,
+                src_meta,
+                src_vc,
                 src_id,
                 src_level_or_len,
                 i,
@@ -300,6 +335,8 @@ fn preleaf_unary_tail_check(
     res0_val: Num,
     l_id: u32,
     r_id: u32,
+    bin_meta: u32,
+    bin_vc: u64,
     left_level_or_len: u32,
     l_base: usize,
     l_stride: usize,
@@ -343,6 +380,11 @@ fn preleaf_unary_tail_check(
             ri,
             u0,
             goal,
+            u_op_idx,
+            0u32,
+            bin_meta,
+            0u64,
+            bin_vc,
         );
         if ok {
             if is_root {
@@ -391,6 +433,7 @@ fn unary_emit_op(
     sprec: u8,
     ok_bef: bool,
     req_vars: bool,
+    src_meta: u32,
     src_vc: u64,
     src_id: u32,
     src_level_or_len: u32,
@@ -448,7 +491,7 @@ fn unary_emit_op(
                 out_buf[d] = gpu_unary_apply_(uop_pos, v);
             }
         }
-        if req_vars && gpu_match_vec(out_buf, goal) {
+        if req_vars && gpu_match_vec(out_buf, goal, false, op_idx, 0u32, src_meta, 0u64, src_vc) {
             if is_root {
                 record_root_match(
                     comptime!(KIND_ROOT_UNARY),
@@ -519,9 +562,11 @@ fn parens_unary_leaf_op(
     #[comptime] uop_pos: usize,
     goal0: Num,
     src_out0: Num,
+    src_vc: u64,
     src_id: u32,
     src_level_or_len: u32,
     i: usize,
+    target_len: u32,
     cache_out_dims: &[Num],
     src_dims: &[Num],
     src_base: usize,
@@ -534,6 +579,14 @@ fn parens_unary_leaf_op(
 ) {
     let u_op_idx = comptime!(OP_UNARY_INDEX_TABLE[uop_pos].raw());
     let pu0 = gpu_unary_apply_(uop_pos, src_out0);
+    let parens_meta = pack_meta(
+        comptime!(OP_INDEX_PARENS.prec()),
+        p_op,
+        false,
+        true,
+        true,
+        u8::cast_from(target_len),
+    );
     if check_unary_or_parens_leaf_match(
         is_root,
         UNARY_MODE_ONE,
@@ -547,6 +600,9 @@ fn parens_unary_leaf_op(
         src_base,
         src_stride,
         goal,
+        u_op_idx,
+        parens_meta,
+        src_vc,
     ) {
         if is_root {
             record_root_match(
@@ -587,6 +643,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             #[comptime] op1_pos: usize,
             goal0: Num,
             u1_0: Num,
+            src_meta: u32,
+            src_vc: u64,
             src_id: u32,
             src_level_or_len: u32,
             i: usize,
@@ -611,6 +669,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             comptime!($idx),
                             goal0,
                             u1_0,
+                            src_meta,
+                            src_vc,
                             src_id,
                             src_level_or_len,
                             i,
@@ -638,6 +698,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             #[comptime] unary_leaf_mask: u64,
             goal0: Num,
             src_out0: Num,
+            src_meta: u32,
+            src_vc: u64,
             src_id: u32,
             sprec: u8,
             src_level_or_len: u32,
@@ -663,6 +725,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             comptime!($idx),
                             goal0,
                             src_out0,
+                            src_meta,
+                            src_vc,
                             src_id,
                             sprec,
                             src_level_or_len,
@@ -693,6 +757,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             res0_val: Num,
             l_id: u32,
             r_id: u32,
+            bin_meta: u32,
+            bin_vc: u64,
             left_level_or_len: u32,
             l_base: usize,
             l_stride: usize,
@@ -722,6 +788,8 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             res0_val,
                             l_id,
                             r_id,
+                            bin_meta,
+                            bin_vc,
                             left_level_or_len,
                             l_base,
                             l_stride,
@@ -751,6 +819,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             sprec: u8,
             ok_bef: bool,
             req_vars: bool,
+            src_meta: u32,
             src_vc: u64,
             src_id: u32,
             src_level_or_len: u32,
@@ -787,6 +856,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                         sprec,
                         ok_bef,
                         req_vars,
+                        src_meta,
                         src_vc,
                         src_id,
                         src_level_or_len,
@@ -825,9 +895,11 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             goal_is_binary: bool,
             goal0: Num,
             src_out0: Num,
+            src_vc: u64,
             src_id: u32,
             src_level_or_len: u32,
             i: usize,
+            target_len: u32,
             cache_out_dims: &[Num],
             src_dims: &[Num],
             src_base: usize,
@@ -847,9 +919,11 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             comptime!($idx),
                             goal0,
                             src_out0,
+                            src_vc,
                             src_id,
                             src_level_or_len,
                             i,
+                            target_len,
                             cache_out_dims,
                             src_dims,
                             src_base,
@@ -920,6 +994,8 @@ pub fn k_unary_leaf(
                 unary_leaf_mask,
                 goal0,
                 src_out0,
+                src_meta,
+                src_vc,
                 src_id,
                 sprec,
                 src_level_or_len,
@@ -999,6 +1075,7 @@ pub fn k_unary_emit(
                 sprec,
                 ok_bef,
                 req_vars,
+                src_meta,
                 src_vc,
                 src_id,
                 src_level_or_len,
@@ -1080,6 +1157,9 @@ pub fn k_parens_unary_leaf(
                 src_base,
                 src_stride,
                 goal,
+                p_op,
+                src_meta,
+                src_vc,
             ) {
                 if is_root {
                     record_root_match(
@@ -1115,9 +1195,11 @@ pub fn k_parens_unary_leaf(
                 goal_is_binary,
                 goal0,
                 src_out0,
+                src_vc,
                 src_id,
                 src_level_or_len,
                 i,
+                target_len,
                 cache_out_dims,
                 src_dims,
                 src_base,
@@ -1208,7 +1290,18 @@ pub fn k_parens_emit(
             if is_root {
                 src_id = src_global_id_base + u32::cast_from(i);
             }
-            if gpu_uses_required_vars(src_vc) && gpu_match_vec(&mut out_buf, goal) {
+            if gpu_uses_required_vars(src_vc)
+                && gpu_match_vec(
+                    &mut out_buf,
+                    goal,
+                    false,
+                    p_op,
+                    0u32,
+                    src_meta,
+                    0u64,
+                    src_vc,
+                )
+            {
                 if is_root {
                     record_root_match(
                         comptime!(KIND_ROOT_PARENS),

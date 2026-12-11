@@ -54,7 +54,7 @@ impl GpuSearchContext {
             self.addr_type_for(&[&self.all_cache_out_dims, &o_dims, &self.d_frontier_traces]);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
-        if leaf_mask != 0 {
+        if GPU_BUCKETING && leaf_mask != 0 {
             let flags =
                 pack_kernel_flags(is_root, swap_oi, do_unary_leaf2, false, self.goal_is_binary);
             unsafe {
@@ -102,55 +102,103 @@ impl GpuSearchContext {
             return;
         }
 
-        let n_bkts = inner.num_scan_buckets;
         let gx = (outer_count as u64)
             .div_ceil(BLOCK_SIZE as u64)
             .clamp(1, MAX_GRID_X as u64) as u32;
-        let mut gy = 1u32;
-        let mut bkts_per_y = n_bkts;
-        if (gx as u64) < BSCAN_MIN_GRID_X && n_bkts > BLOCK_SIZE {
-            gy = BSCAN_MAX_GRID_Y.min(n_bkts.div_ceil(BLOCK_SIZE)) as u32;
-            bkts_per_y = n_bkts.div_ceil(gy as usize);
-        }
+        let scan_flags = pack_kernel_flags(is_root, swap_oi, false, false, false);
 
-        let bscan_flags = pack_kernel_flags(is_root, swap_oi, false, false, false);
-        let mut rem = bs_mask;
-        while rem != 0 {
-            let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
-            unsafe {
-                k_bin_leaf_bucket_scan::launch_unchecked(
-                    &self.client,
-                    CubeCount::Static(gx, gy, 1),
-                    dim,
-                    addr,
-                    chunk_mask,
-                    bscan_flags,
-                    Self::buf::<Num>(&self.all_cache_out_dims),
-                    Self::buf::<Num>(&o_dims),
-                    Self::buf::<u32>(&o_meta),
-                    Self::buf::<u64>(&o_vc),
-                    outer_lvl_or_len as u32,
-                    o_base,
-                    o_stride,
-                    outer_count,
-                    o_gbase,
-                    inner_lvl as u32,
-                    inner.out_dims_base,
-                    inner.count,
-                    Self::buf::<u32>(&inner.meta),
-                    Self::buf::<u64>(&inner.var_counts),
-                    inner.global_id_base,
-                    Self::buf::<Num>(&inner.scan_bkt_out0),
-                    Self::buf::<u64>(&inner.scan_bkt_ranges),
-                    n_bkts,
-                    bkts_per_y,
-                    target_len as u32,
-                    Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<u32>(&self.d_frontier_traces),
-                    Self::buf::<u32>(&self.d_trace_bases),
-                    Self::buf::<u32>(&self.d_matches),
-                    Self::buf::<u32>(&self.d_match_count),
-                );
+        if GPU_BUCKETING {
+            let n_bkts = inner.num_scan_buckets;
+            let mut gy = 1u32;
+            let mut bkts_per_y = n_bkts;
+            if (gx as u64) < BSCAN_MIN_GRID_X && n_bkts > BLOCK_SIZE {
+                gy = BSCAN_MAX_GRID_Y.min(n_bkts.div_ceil(BLOCK_SIZE)) as u32;
+                bkts_per_y = n_bkts.div_ceil(gy as usize);
+            }
+
+            let mut rem = bs_mask;
+            while rem != 0 {
+                let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
+                unsafe {
+                    k_bin_leaf_bucket_scan::launch_unchecked(
+                        &self.client,
+                        CubeCount::Static(gx, gy, 1),
+                        dim,
+                        addr,
+                        chunk_mask,
+                        scan_flags,
+                        Self::buf::<Num>(&self.all_cache_out_dims),
+                        Self::buf::<Num>(&o_dims),
+                        Self::buf::<u32>(&o_meta),
+                        Self::buf::<u64>(&o_vc),
+                        outer_lvl_or_len as u32,
+                        o_base,
+                        o_stride,
+                        outer_count,
+                        o_gbase,
+                        inner_lvl as u32,
+                        inner.out_dims_base,
+                        inner.count,
+                        Self::buf::<u32>(&inner.meta),
+                        Self::buf::<u64>(&inner.var_counts),
+                        inner.global_id_base,
+                        Self::buf::<Num>(&inner.scan_bkt_out0),
+                        Self::buf::<u64>(&inner.scan_bkt_ranges),
+                        n_bkts,
+                        bkts_per_y,
+                        target_len as u32,
+                        Self::buf::<Num>(&self.d_goal),
+                        Self::buf::<u32>(&self.d_frontier_traces),
+                        Self::buf::<u32>(&self.d_trace_bases),
+                        Self::buf::<u32>(&self.d_matches),
+                        Self::buf::<u32>(&self.d_match_count),
+                    );
+                }
+            }
+        } else {
+            let inner_cnt = inner.count;
+            let mut gy = 1u32;
+            let mut items_per_y = inner_cnt;
+            if (gx as u64) < BSCAN_MIN_GRID_X && inner_cnt > BLOCK_SIZE {
+                gy = BSCAN_MAX_GRID_Y.min(inner_cnt.div_ceil(BLOCK_SIZE)) as u32;
+                items_per_y = inner_cnt.div_ceil(gy as usize);
+            }
+
+            let mut rem = bs_mask;
+            while rem != 0 {
+                let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
+                unsafe {
+                    k_bin_leaf_flat::launch_unchecked(
+                        &self.client,
+                        CubeCount::Static(gx, gy, 1),
+                        dim,
+                        addr,
+                        chunk_mask,
+                        scan_flags,
+                        Self::buf::<Num>(&self.all_cache_out_dims),
+                        Self::buf::<Num>(&o_dims),
+                        Self::buf::<u32>(&o_meta),
+                        Self::buf::<u64>(&o_vc),
+                        outer_lvl_or_len as u32,
+                        o_base,
+                        o_stride,
+                        outer_count,
+                        o_gbase,
+                        inner_lvl as u32,
+                        inner.out_dims_base,
+                        inner.count,
+                        Self::buf::<u32>(&inner.meta),
+                        Self::buf::<u64>(&inner.var_counts),
+                        inner.global_id_base,
+                        items_per_y,
+                        target_len as u32,
+                        Self::buf::<Num>(&self.d_goal),
+                        Self::buf::<u32>(&self.d_frontier_traces),
+                        Self::buf::<u32>(&self.d_trace_bases),
+                        Self::buf::<u32>(&self.d_matches),
+                        Self::buf::<u32>(&self.d_match_count),
+                    );
+                }
             }
         }
     }

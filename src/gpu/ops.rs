@@ -3,10 +3,13 @@
 use cubecl::prelude::*;
 
 use crate::{
+    matcher::Match as _,
     operator::{
         hash_u64, UnaryOp, HASH_GAMMA, HASH_MIX1, HASH_MIX2, HASH_VEC_ADD, MIN_BINARY_OP_LEN,
     },
-    params::{Num, BINARY_OPERATORS, ERROR_VALUE, GOAL, INPUTS, MAX_LENGTH, UNARY_OPERATORS},
+    params::{
+        Matcher, Num, BINARY_OPERATORS, ERROR_VALUE, GOAL, INPUTS, MAX_LENGTH, UNARY_OPERATORS,
+    },
 };
 
 pub trait NumKind {
@@ -52,7 +55,11 @@ pub const ERR_VAL: Num = match ERROR_VALUE {
 
 pub const BLOCK_SIZE: usize = 64;
 const _: () = assert!(BLOCK_SIZE >= 32 && BLOCK_SIZE <= 1024 && BLOCK_SIZE.is_power_of_two());
-pub const MAX_SCAN_BKT_LEN: usize = usize::MAX;
+pub const GPU_BUCKETING: bool = Matcher::MAX_BUCKET_SIZE.is_some();
+pub const MAX_SCAN_BKT_LEN: usize = match Matcher::MAX_BUCKET_SIZE {
+    Some(n) => n,
+    None => 0,
+};
 pub const MAX_GPU_BIN_OPS: usize = u64::BITS as usize;
 pub const MAX_GPU_UNARY_OPS: usize = u64::BITS as usize;
 pub const MAX_GPU_STEPS: usize = 32;

@@ -346,6 +346,7 @@ fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
     check_match: bool,
 ) {
     let op_def = const { BinaryOp::of::<Op>() };
+    let max_bucket_size = Matcher::MAX_BUCKET_SIZE.unwrap();
     for el in bucket_left {
         for er in bucket_right {
             if el.is_literal() && er.is_literal() {
@@ -362,7 +363,7 @@ fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
                 } else if let Some(output) = vec_apply_bin::<Op>(el.output.clone(), &er.output) {
                     new_bucket.push(Expr::bin(el.into(), er.into(), op_idx, var_count, output));
 
-                    if new_bucket.len() == Matcher::MAX_BUCKET_SIZE.unwrap() {
+                    if new_bucket.len() == max_bucket_size {
                         save_bucket(cn, new_bucket, out0, n, cache, cache_indices, hashset_cache);
                     }
                 }
@@ -415,10 +416,12 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
         false
     };
 
+    let is_leaf = is_leaf_expr(op_idx, n);
+    let check_match = Matcher::MATCH_1BY1 && is_leaf;
+
     if can_apply_left {
         if let Some(new_out0) = apply_bin_::<Op>(out0, out0_other) {
-            let check_match = Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n);
-            if !check_match || Matcher::new().match_one(0, new_out0) {
+            if !is_leaf || Matcher::new().match_one(0, new_out0) {
                 find_binary_operators_bucketed::<Op>(
                     cn,
                     bucket,
@@ -438,8 +441,7 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
 
     if can_apply_right {
         if let Some(new_out0) = apply_bin_::<Op>(out0_other, out0) {
-            let check_match = Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n);
-            if !check_match || Matcher::new().match_one(0, new_out0) {
+            if !is_leaf || Matcher::new().match_one(0, new_out0) {
                 find_binary_operators_bucketed::<Op>(
                     cn,
                     other_slice,
@@ -675,9 +677,10 @@ fn visit_bucketed_unary_op<Op: UnaryOpSpec>(
     }
 
     let new_out0 = apply_unary_::<Op>(out0);
-    let check_match = Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n);
+    let is_leaf = is_leaf_expr(op_idx, n);
+    let check_match = Matcher::MATCH_1BY1 && is_leaf;
 
-    if !check_match || Matcher::new().match_one(0, new_out0) {
+    if !is_leaf || Matcher::new().match_one(0, new_out0) {
         let op_def = const { UnaryOp::of::<Op>() };
         for er in bucket {
             if !can_use_required_vars(er.var_count, n) {

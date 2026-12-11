@@ -274,6 +274,127 @@ pub(super) fn bucket_scan_eval_op(
 }
 
 #[cube]
+pub(super) fn flat_leaf_eval_op(
+    #[comptime] op_pos: usize,
+    is_root: bool,
+    is_backward: bool,
+    goal0: Num,
+    outer_out0: Num,
+    outer_meta: u32,
+    outer_vc: u64,
+    outer_id: u32,
+    outer_len: u32,
+    outer_base: usize,
+    outer_stride: usize,
+    outer_idx: usize,
+    inner_out0: Num,
+    inner_meta: u32,
+    inner_vc: u64,
+    inner_id: u32,
+    inner_base: usize,
+    inner_count: usize,
+    j: usize,
+    cache_out_dims: &[Num],
+    outer_dims: &[Num],
+    goal: &[Num],
+    frontier_traces: &[u32],
+    trace_bases: &[u32],
+    matches: &mut [u32],
+    match_count: &[Atomic<u32>],
+) {
+    let op_idx = comptime!(OP_BINARY_INDEX_TABLE[op_pos].raw());
+    let can = if is_backward {
+        gpu_bin_can_apply(op_pos, inner_meta, inner_id, outer_meta, outer_id)
+    } else {
+        gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
+    };
+    if can {
+        let l0 = if is_backward { inner_out0 } else { outer_out0 };
+        let rr0 = if is_backward { outer_out0 } else { inner_out0 };
+        let r0 = gpu_bin_apply_(op_pos, l0, rr0);
+        if r0.ok && gpu_dim0_matches(r0.val, goal0) {
+            let l_is_f = if is_backward { false } else { !is_root };
+            let r_is_f = if is_backward { !is_root } else { false };
+            let lb = if is_backward { inner_base } else { outer_base };
+            let ls = if is_backward {
+                inner_count
+            } else {
+                outer_stride
+            };
+            let li = if is_backward { j } else { outer_idx };
+            let rb = if is_backward { outer_base } else { inner_base };
+            let rs = if is_backward {
+                outer_stride
+            } else {
+                inner_count
+            };
+            let ri = if is_backward { outer_idx } else { j };
+            let el_meta = if is_backward { inner_meta } else { outer_meta };
+            let er_meta = if is_backward { outer_meta } else { inner_meta };
+            let el_vc = if is_backward { inner_vc } else { outer_vc };
+            let er_vc = if is_backward { outer_vc } else { inner_vc };
+            let ok_tail = check_bin_tail_match(
+                op_pos,
+                false,
+                0usize,
+                l_is_f,
+                r_is_f,
+                cache_out_dims,
+                outer_dims,
+                lb,
+                ls,
+                li,
+                rb,
+                rs,
+                ri,
+                r0.val,
+                goal,
+                op_idx,
+                el_meta,
+                er_meta,
+                el_vc,
+                er_vc,
+            );
+            if ok_tail {
+                if is_root {
+                    let rl = if is_backward { inner_id } else { outer_id };
+                    let rr = if is_backward { outer_id } else { inner_id };
+                    record_root_match(
+                        comptime!(KIND_ROOT_BIN),
+                        op_idx,
+                        rl,
+                        rr,
+                        false,
+                        0u8,
+                        matches,
+                        match_count,
+                    );
+                } else {
+                    let step_kind = if is_backward {
+                        comptime!(KIND_STEP_BIN_L)
+                    } else {
+                        comptime!(KIND_STEP_BIN_R)
+                    };
+                    record_frontier_match(
+                        outer_len,
+                        u32::cast_from(outer_idx),
+                        step_kind,
+                        op_idx,
+                        inner_id,
+                        false,
+                        0u8,
+                        frontier_traces,
+                        trace_bases,
+                        matches,
+                        match_count,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cube]
 pub(super) fn preleaf_unary_op_dir(
     #[comptime] op_pos: usize,
     is_root: bool,
@@ -282,9 +403,11 @@ pub(super) fn preleaf_unary_op_dir(
     #[comptime] unary_leaf_mask: u64,
     goal0: Num,
     l_meta: u32,
+    l_vc: u64,
     l_id: u32,
     l_out0: Num,
     r_meta: u32,
+    r_vc: u64,
     r_id: u32,
     r0: Num,
     left_level_or_len: u32,
@@ -294,6 +417,7 @@ pub(super) fn preleaf_unary_op_dir(
     r_base: usize,
     r_count: usize,
     j: usize,
+    target_len: u32,
     cache_out_dims: &[Num],
     l_dims: &[Num],
     goal: &[Num],
@@ -322,6 +446,10 @@ pub(super) fn preleaf_unary_op_dir(
                 let rb = if is_bwd { l_base } else { r_base };
                 let rs = if is_bwd { l_stride } else { r_count };
                 let ri = if is_bwd { i } else { j };
+                let el_meta = if is_bwd { r_meta } else { l_meta };
+                let er_meta = if is_bwd { l_meta } else { r_meta };
+                let el_vc = if is_bwd { r_vc } else { l_vc };
+                let er_vc = if is_bwd { l_vc } else { r_vc };
                 let ok = check_bin_tail_match(
                     op_pos,
                     false,
@@ -338,6 +466,11 @@ pub(super) fn preleaf_unary_op_dir(
                     ri,
                     res0.val,
                     goal,
+                    op_idx,
+                    el_meta,
+                    er_meta,
+                    el_vc,
+                    er_vc,
                 );
                 if ok {
                     if is_root {
@@ -375,6 +508,25 @@ pub(super) fn preleaf_unary_op_dir(
                     }
                 }
             }
+            let ok_bef = if is_bwd {
+                meta_ok_before_kw(l_meta)
+            } else {
+                meta_ok_before_kw(r_meta)
+            };
+            let ok_aft = if is_bwd {
+                meta_ok_after_kw(r_meta)
+            } else {
+                meta_ok_after_kw(l_meta)
+            };
+            let bin_meta = pack_meta(
+                comptime!(BINARY_OPERATORS[op_pos].prec),
+                op_idx,
+                false,
+                ok_bef,
+                ok_aft,
+                u8::cast_from(target_len),
+            );
+            let bin_vc = l_vc + r_vc;
             dispatch_preleaf_unary(
                 is_root,
                 is_bwd,
@@ -385,6 +537,8 @@ pub(super) fn preleaf_unary_op_dir(
                 res0.val,
                 l_id,
                 r_id,
+                bin_meta,
+                bin_vc,
                 left_level_or_len,
                 l_base,
                 l_stride,
@@ -414,9 +568,16 @@ pub(super) struct NonleafEvalInfo {
 #[cube]
 pub(super) fn eval_nonleaf_op_vec(
     #[comptime] op_pos: usize,
+    is_root: bool,
     is_bwd: bool,
-    l_vec: &mut Array<Num>,
-    r_vec: &mut Array<Num>,
+    cache_out_dims: &[Num],
+    l_dims: &[Num],
+    l_base: usize,
+    l_stride: usize,
+    l_idx: usize,
+    r_base: usize,
+    r_stride: usize,
+    r_idx: usize,
     out_buf: &mut Array<Num>,
 ) -> NonleafEvalInfo {
     let mut ok_all = true;
@@ -426,16 +587,18 @@ pub(super) fn eval_nonleaf_op_vec(
         if comptime!(UNROLL_GOAL_ARRAYS) {
             #[unroll]
             for d in 0usize..comptime!(GOAL_LEN) {
-                let lv = l_vec[d];
-                let rv = r_vec[d];
+                let lv =
+                    load_outer_dim(is_root, cache_out_dims, l_dims, l_base, l_stride, l_idx, d);
+                let rv = cache_out_dims[r_base + d * r_stride + r_idx];
                 let lo = if swap { rv } else { lv };
                 let ro = if swap { lv } else { rv };
                 out_buf[d] = op_apply_raw(op_pos, lo, ro).val;
             }
         } else {
             for d in 0usize..comptime!(GOAL_LEN) {
-                let lv = l_vec[d];
-                let rv = r_vec[d];
+                let lv =
+                    load_outer_dim(is_root, cache_out_dims, l_dims, l_base, l_stride, l_idx, d);
+                let rv = cache_out_dims[r_base + d * r_stride + r_idx];
                 let lo = if swap { rv } else { lv };
                 let ro = if swap { lv } else { rv };
                 out_buf[d] = op_apply_raw(op_pos, lo, ro).val;
@@ -444,8 +607,8 @@ pub(super) fn eval_nonleaf_op_vec(
     } else {
         let mut d = 0usize;
         while ok_all && d < comptime!(GOAL_LEN) {
-            let lv = l_vec[d];
-            let rv = r_vec[d];
+            let lv = load_outer_dim(is_root, cache_out_dims, l_dims, l_base, l_stride, l_idx, d);
+            let rv = cache_out_dims[r_base + d * r_stride + r_idx];
             let lo = if swap { rv } else { lv };
             let ro = if swap { lv } else { rv };
             let res = gpu_bin_apply_(op_pos, lo, ro);

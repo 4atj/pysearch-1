@@ -352,6 +352,11 @@ pub(super) fn check_bin_tail_match(
     r_idx: usize,
     r0_val: Num,
     goal: &[Num],
+    final_op_idx: u8,
+    el_meta: u32,
+    er_meta: u32,
+    el_vc: u64,
+    er_vc: u64,
 ) -> bool {
     let mut ok = true;
     if comptime!(Matcher::MATCH_1BY1) {
@@ -408,6 +413,16 @@ pub(super) fn check_bin_tail_match(
                 }
                 d += 1usize;
             }
+        }
+        if ok {
+            ok = m.match_final(
+                comptime!(!has_unary),
+                final_op_idx,
+                el_meta,
+                er_meta,
+                el_vc,
+                er_vc,
+            );
         }
     } else {
         let mut out_buf = Array::<Num>::new(comptime!(GOAL_LEN));
@@ -467,7 +482,16 @@ pub(super) fn check_bin_tail_match(
             }
         }
         if ok {
-            ok = gpu_match_vec(&mut out_buf, goal);
+            ok = gpu_match_vec(
+                &mut out_buf,
+                goal,
+                comptime!(!has_unary),
+                final_op_idx,
+                el_meta,
+                er_meta,
+                el_vc,
+                er_vc,
+            );
         }
     }
     ok
@@ -515,7 +539,8 @@ pub(super) fn check_leaf_bucket(
                 gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
             };
             if can {
-                let vc_res = gpu_add_var_counts(outer_vc, inner_vc_buf[j], target_len);
+                let inner_vc = inner_vc_buf[j];
+                let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
                 if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
                     let l_is_f = if is_backward { false } else { !is_root };
                     let r_is_f = if is_backward { !is_root } else { false };
@@ -533,6 +558,10 @@ pub(super) fn check_leaf_bucket(
                         inner_count
                     };
                     let ri = if is_backward { outer_idx } else { j };
+                    let el_meta = if is_backward { inner_meta } else { outer_meta };
+                    let er_meta = if is_backward { outer_meta } else { inner_meta };
+                    let el_vc = if is_backward { inner_vc } else { outer_vc };
+                    let er_vc = if is_backward { outer_vc } else { inner_vc };
                     let ok_tail = check_bin_tail_match(
                         op_pos,
                         false,
@@ -549,6 +578,11 @@ pub(super) fn check_leaf_bucket(
                         ri,
                         r0_val,
                         goal,
+                        op_idx,
+                        el_meta,
+                        er_meta,
+                        el_vc,
+                        er_vc,
                     );
                     if ok_tail {
                         if is_root {

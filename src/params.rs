@@ -84,6 +84,18 @@ impl GpuMatcher {
         }
         ok
     }
+
+    pub fn match_final(
+        &mut self,
+        _has_left: bool,
+        _op_idx: u8,
+        _el_meta: u32,
+        _er_meta: u32,
+        _el_vc: u64,
+        _er_vc: u64,
+    ) -> bool {
+        true
+    }
 }
 
 pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];

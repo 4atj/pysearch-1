@@ -401,7 +401,8 @@ impl GpuSearchContext {
                     let include = match mode {
                         MODE_NONLEAF | MODE_NONLEAF_PRELEAF => !is_leaf,
                         MODE_LEAF_PRELEAF | MODE_LEAF_MAX => {
-                            Matcher::EXACT_GOAL
+                            GPU_BUCKETING
+                                && Matcher::EXACT_GOAL
                                 && is_leaf
                                 && meta.supports_hash_probe
                                 && (goal_is_binary || !meta.is_binary_only)
@@ -409,7 +410,10 @@ impl GpuSearchContext {
                         MODE_BSCAN_PRELEAF | MODE_BSCAN_MAX => {
                             is_leaf
                                 && (goal_is_binary || !meta.is_binary_only)
-                                && (!Matcher::EXACT_GOAL || HAS_ERR || !meta.always_solves_out0)
+                                && (!GPU_BUCKETING
+                                    || !Matcher::EXACT_GOAL
+                                    || HAS_ERR
+                                    || !meta.always_solves_out0)
                         }
                         _ => false,
                     };

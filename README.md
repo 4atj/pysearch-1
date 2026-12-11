@@ -25,7 +25,7 @@ In `src/main.rs` you can change the `#[path = "params.rs"]` attribute to manage 
 - **`MAX_LENGTH` / `MAX_CACHE_LENGTH`**:
   - Lengths `1..=MAX_CACHE_LENGTH` are cached in memory and deduplicated by output vector (keeping highest precedence).
   - Lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` are searched without caching full expression trees.
-  - Recommended: `MAX_CACHE_LENGTH = MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU (clamped to `>= 1`).
+  - Recommended: `MAX_CACHE_LENGTH = MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU.
 - **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism.
 - **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL`.
 - **`Matcher` / `GpuMatcher`**: Custom output matching (`EXACT_GOAL`, `MATCH_1BY1`, `MAX_BUCKET_SIZE`, `match_one`, `match_final`).

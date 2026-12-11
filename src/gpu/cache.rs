@@ -4,7 +4,8 @@ use cubecl::server::Handle;
 use super::{ops::*, CacheLevelGpu, GpuSearchContext};
 use crate::{
     expr::{ok_after_keyword, ok_before_keyword},
-    params::Num,
+    matcher::Match as _,
+    params::{Matcher, Num},
     search::{Cache, HashSetCache},
 };
 
@@ -37,7 +38,7 @@ impl GpuSearchContext {
         }
 
         let mut order: Vec<usize> = (0..count).collect();
-        if !exprs.windows(2).all(|w| w[0].output[0] <= w[1].output[0]) {
+        if GPU_BUCKETING && !exprs.windows(2).all(|w| w[0].output[0] <= w[1].output[0]) {
             order.sort_by_key(|&idx| exprs[idx].output[0]);
         }
 
@@ -60,15 +61,36 @@ impl GpuSearchContext {
             ));
             var_counts.push(pack_var_counts_host(&e.var_count));
 
-            let out0 = e.output[0];
-            if let Some(&last_o) = bkt_out0.last() {
-                if last_o == out0 {
-                    *bkt_ranges.last_mut().unwrap() += pack_bkt_range_host(0, 1);
-                    continue;
+            if GPU_BUCKETING {
+                let out0 = e.output[0];
+                if let Some(&last_o) = bkt_out0.last() {
+                    if last_o == out0 {
+                        *bkt_ranges.last_mut().unwrap() += pack_bkt_range_host(0, 1);
+                        continue;
+                    }
                 }
+                bkt_out0.push(out0);
+                bkt_ranges.push(pack_bkt_range_host(new_idx, 1));
             }
-            bkt_out0.push(out0);
-            bkt_ranges.push(pack_bkt_range_host(new_idx, 1));
+        }
+
+        if !GPU_BUCKETING {
+            self.cache_levels[level] = Some(CacheLevelGpu {
+                count,
+                global_id_base: global_base,
+                out_dims_base: 0,
+                num_buckets: 0,
+                num_scan_buckets: 0,
+                out0_hash_mask: 0,
+                meta: self.client.create_from_slice(u32::as_bytes(&meta)),
+                var_counts: self.client.create_from_slice(u64::as_bytes(&var_counts)),
+                bkt_out0: self.client.empty(std::mem::size_of::<Num>()),
+                bkt_ranges: self.client.empty(std::mem::size_of::<u64>()),
+                scan_bkt_out0: self.client.empty(std::mem::size_of::<Num>()),
+                scan_bkt_ranges: self.client.empty(std::mem::size_of::<u64>()),
+                out0_hash: self.client.empty(std::mem::size_of::<u32>()),
+            });
+            return;
         }
 
         let mut scan_bkt_out0 = Vec::with_capacity(bkt_out0.len());
@@ -86,18 +108,36 @@ impl GpuSearchContext {
             scan_bkt_ranges.push(pack_bkt_range_host(cur, rem as u64));
         }
 
-        let num_buckets = bkt_out0.len();
         let num_scan_buckets = scan_bkt_out0.len();
-        let hash_cap = (num_buckets * 2).max(16).next_power_of_two();
-        let hash_mask = (hash_cap - 1) as u32;
-        let mut out0_hash = vec![OUT0_HASH_EMPTY; hash_cap];
-        for (b_idx, &out0) in bkt_out0.iter().enumerate() {
-            let mut pos = (gpu_hash_u64_host(num_to_u64(out0)) as usize) & (hash_mask as usize);
-            while out0_hash[pos] != OUT0_HASH_EMPTY {
-                pos = (pos + 1) & (hash_mask as usize);
+        let (num_buckets, hash_mask, bkt_out0_h, bkt_ranges_h, out0_hash_h) = if Matcher::EXACT_GOAL
+        {
+            let nb = bkt_out0.len();
+            let hash_cap = (nb * 2).max(16).next_power_of_two();
+            let mask = (hash_cap - 1) as u32;
+            let mut out0_hash = vec![OUT0_HASH_EMPTY; hash_cap];
+            for (b_idx, &out0) in bkt_out0.iter().enumerate() {
+                let mut pos = (gpu_hash_u64_host(num_to_u64(out0)) as usize) & (mask as usize);
+                while out0_hash[pos] != OUT0_HASH_EMPTY {
+                    pos = (pos + 1) & (mask as usize);
+                }
+                out0_hash[pos] = b_idx as u32;
             }
-            out0_hash[pos] = b_idx as u32;
-        }
+            (
+                nb,
+                mask,
+                self.client.create_from_slice(Num::as_bytes(&bkt_out0)),
+                self.client.create_from_slice(u64::as_bytes(&bkt_ranges)),
+                self.client.create_from_slice(u32::as_bytes(&out0_hash)),
+            )
+        } else {
+            (
+                0,
+                0,
+                self.client.empty(std::mem::size_of::<Num>()),
+                self.client.empty(std::mem::size_of::<u64>()),
+                self.client.empty(std::mem::size_of::<u32>()),
+            )
+        };
 
         self.cache_levels[level] = Some(CacheLevelGpu {
             count,
@@ -108,13 +148,13 @@ impl GpuSearchContext {
             out0_hash_mask: hash_mask,
             meta: self.client.create_from_slice(u32::as_bytes(&meta)),
             var_counts: self.client.create_from_slice(u64::as_bytes(&var_counts)),
-            bkt_out0: self.client.create_from_slice(Num::as_bytes(&bkt_out0)),
-            bkt_ranges: self.client.create_from_slice(u64::as_bytes(&bkt_ranges)),
+            bkt_out0: bkt_out0_h,
+            bkt_ranges: bkt_ranges_h,
             scan_bkt_out0: self.client.create_from_slice(Num::as_bytes(&scan_bkt_out0)),
             scan_bkt_ranges: self
                 .client
                 .create_from_slice(u64::as_bytes(&scan_bkt_ranges)),
-            out0_hash: self.client.create_from_slice(u32::as_bytes(&out0_hash)),
+            out0_hash: out0_hash_h,
         });
     }
 

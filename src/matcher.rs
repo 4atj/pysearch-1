@@ -21,23 +21,23 @@ pub trait Match: Sized {
     /// Keep it `true` (default) when `match_one` usually rejects early since the
     /// saved vector/expr construction dominates at the leaves.
     ///
-    /// Set it to `false` when `match_one` rarely rejects early. then the
+    /// Set it to `false` when `match_one` rarely rejects early; then the
     /// per-output loop just adds overhead and the full `match_all` path is
     /// cheaper.
     const MATCH_1BY1: bool = true;
 
     /// Maximum number of expressions allowed in a bucket, or `None` to disable
-    /// bucketing by first output value.
+    /// `output[0]` bucketing on both CPU and GPU.
     ///
-    /// When `Some(n)`, cached expressions are bucketed by their first output
-    /// value (`output[0]`) and each bucket is pruned when `match_one(0, _)` is
-    /// `false`. Keep it `Some(_)` (default) when matching on `output[0]` is
-    /// selective then almost every combination is skipped and the bucketing
-    /// overhead is negligible.
+    /// When `Some(n)`, cached expressions are grouped by `output[0]` and each
+    /// leaf bucket is pruned when `match_one(0, _)` is `false` (even when
+    /// `MATCH_1BY1` is `false`, so `match_one(0, _)` must be consistent with
+    /// `match_all`). When `EXACT_GOAL` is `true`, this also enables O(1) `out0`
+    /// hash probing.
     ///
-    /// Set it to `None` when `match_one(0, _)` is rarely `false`; then the
-    /// bucketing loop adds overhead and matching one expression at a time is
-    /// cheaper.
+    /// Set it to `None` when `match_one(0, _)` is rarely `false` (and `EXACT_GOAL`
+    /// is `false`); then sorting/bucketing only adds overhead, so both CPU
+    /// (`single.rs`) and GPU (`k_bin_leaf_flat`) scan expressions without buckets.
     const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
 
     fn new() -> Self;
@@ -46,7 +46,8 @@ pub trait Match: Sized {
         output == GOAL[index]
     }
 
-    // Will be called after match_one returns true for all outputs
+    /// Called after `match_one` returns `true` for all outputs.
+    /// If using GPU acceleration, also implement `GpuMatcher::match_final` in `src/params.rs`.
     fn match_final(self, _el: Option<&Expr>, _er: &Expr, _op: OpIndex) -> bool {
         true
     }
