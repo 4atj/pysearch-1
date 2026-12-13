@@ -184,6 +184,13 @@ impl GpuSearchContext {
             }
         }
 
+        let had_real_buf = self.all_cache_out_dims.size() > std::mem::size_of::<Num>() as u64;
+        self.all_cache_out_dims = self.dummy_num.clone();
+        self.d_cache_lvl_info = self.dummy_num.clone();
+        if had_real_buf {
+            let _ = self.client.memory_cleanup();
+        }
+
         self.all_cache_out_dims = self.client.create_from_slice(Num::as_bytes(&all_dims));
         self.d_cache_lvl_info = self.client.create_from_slice(u64::as_bytes(&lvl_info));
     }
@@ -227,6 +234,14 @@ impl GpuSearchContext {
             }
             slots[pos * HASH_SLOT_WORDS] = h_lo;
             slots[pos * HASH_SLOT_WORDS + 1] = pack_global_hash_hi_host(h_hi, expr.prec());
+        }
+
+        let had_real_buf =
+            self.d_global_hash.size() > (HASH_SLOT_WORDS * std::mem::size_of::<u64>()) as u64;
+        self.d_hash_bloom = self.dummy_num.clone();
+        self.d_global_hash = self.dummy_num.clone();
+        if had_real_buf {
+            let _ = self.client.memory_cleanup();
         }
 
         self.global_hash_mask = mask;

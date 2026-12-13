@@ -33,7 +33,9 @@ pub use ops::UNROLL_GOAL_ARRAYS;
 
 const MAX_GRID_X: u32 = 65_535;
 const MAX_OP_LEN: usize = MAX_BINARY_OP_LEN + 1;
-const DEFAULT_MAX_BUFFER_MB: u64 = 1024;
+const DEFAULT_VRAM_PCT: u128 = 90;
+const HARD_VRAM_PCT: u128 = 96;
+const POOL_PACKING_PCT: u64 = 96;
 const SWAP_OUTER_INNER_THRESHOLD: usize = 8_192;
 
 const MODE_NONLEAF: usize = 0;
@@ -140,34 +142,86 @@ pub struct GpuSearchContext {
 }
 
 impl GpuSearchContext {
-    fn discover_max_buffer_bytes(client: &Client, upper_limit: u64) -> u64 {
-        let min_probe: u64 = 16 * 1024 * 1024;
-        let upper = upper_limit.max(min_probe);
-
-        let can_alloc = |bytes: u64| -> bool {
-            let Ok(sz) = usize::try_from(bytes) else {
-                return false;
-            };
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let h = client.empty(sz);
-                drop(h);
-            }))
-            .is_ok()
+    fn probe_buffer_handle(client: &Client, handle: &Handle) -> bool {
+        let bytes = handle.size();
+        if bytes < std::mem::size_of::<u32>() as u64 {
+            return false;
+        }
+        let n_u32 = (bytes as usize) / std::mem::size_of::<u32>();
+        let last_idx = n_u32.saturating_sub(1);
+        let addr = if bytes > u32::MAX as u64 {
+            AddressType::U64
+        } else {
+            AddressType::U32
         };
 
-        if can_alloc(upper) {
-            return upper;
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ack = client.create_from_slice(u32::as_bytes(&[0u32]));
+            unsafe {
+                k_probe_buf::launch_unchecked(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(1),
+                    addr,
+                    BufferArg::from_raw_parts(handle.clone(), n_u32),
+                    last_idx,
+                    BufferArg::from_raw_parts(ack.clone(), 1),
+                );
+            }
+            match client.read_one(ack) {
+                Ok(out) => u32::from_bytes(&out).first().copied() == Some(1),
+                Err(_) => false,
+            }
+        }))
+        .unwrap_or(false)
+    }
+
+    fn discover_max_buffer_bytes(client: &Client, upper_limit: u64) -> u64 {
+        let min_probe: u64 = 16 * 1024 * 1024;
+        let upper = ((upper_limit.max(min_probe)) / 4) * 4;
+
+        let can_alloc = |bytes: u64| -> bool {
+            let aligned = (bytes / 4) * 4;
+            let Ok(sz) = usize::try_from(aligned) else {
+                return false;
+            };
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let h = client.empty(sz);
+                Self::probe_buffer_handle(client, &h)
+            }))
+            .unwrap_or(false);
+            let _ = client.memory_cleanup();
+            ok
+        };
 
         let mut lo = min_probe;
-        while lo > 1024 * 1024 && !can_alloc(lo) {
-            lo /= 2;
-        }
         if !can_alloc(lo) {
+            while lo > 1024 * 1024 && !can_alloc(lo) {
+                lo /= 2;
+            }
             return lo;
         }
 
         let mut hi = upper;
+        let mut hi_known_failed = false;
+        let mut next = lo.saturating_mul(2);
+        while next <= upper {
+            if can_alloc(next) {
+                lo = next;
+                next = next.saturating_mul(2);
+            } else {
+                hi = next;
+                hi_known_failed = true;
+                break;
+            }
+        }
+        if lo == upper || hi <= lo {
+            return lo;
+        }
+        if !hi_known_failed && can_alloc(upper) {
+            return upper;
+        }
+
         let granularity = 16 * 1024 * 1024;
         while hi.saturating_sub(lo) > granularity {
             let mid = lo + (hi - lo) / 2;
@@ -206,6 +260,15 @@ impl GpuSearchContext {
                 + cl.out0_hash.size();
         }
         total
+    }
+
+    fn reserved_vram_bytes(&self) -> u64 {
+        let pool_reserved = self
+            .client
+            .memory_report(cubecl::MemoryScope::Device)
+            .usage()
+            .bytes_reserved as u64;
+        pool_reserved.max(self.static_vram_bytes())
     }
 
     fn first_lvl_max_items(&self, first_lvl: usize) -> u64 {
@@ -343,6 +406,98 @@ impl GpuSearchContext {
         Ok(caps)
     }
 
+    fn release_frontiers(&mut self) {
+        for fl in &mut self.frontiers {
+            *fl = None;
+        }
+        self.d_frontier_traces = self.dummy_num.clone();
+        self.d_trace_bases = self.dummy_num.clone();
+        let _ = self.client.memory_cleanup();
+    }
+
+    fn try_allocate_frontiers(
+        &mut self,
+        first_lvl: usize,
+        caps: &[usize],
+        hard_vram_ceiling: u64,
+    ) -> Result<(), String> {
+        let mut trace_bases = vec![0u32; MAX_GPU_LEVELS];
+        let mut total_trace_slots = 1usize;
+
+        for (idx, &cap) in caps.iter().enumerate() {
+            let lvl = first_lvl + idx;
+            let tail_reserve = (cap / 16).clamp(1, 2_097_152).min(cap / 2);
+            let flush_threshold = cap.saturating_sub(tail_reserve).max(1);
+
+            trace_bases[lvl] = total_trace_slots as u32;
+            total_trace_slots += cap;
+
+            let alloc_res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FrontierLevelGpu {
+                    cap,
+                    flush_threshold,
+                    trace_base: trace_bases[lvl] as usize,
+                    out_dims: self
+                        .client
+                        .empty(GOAL_LEN * cap * std::mem::size_of::<Num>()),
+                    meta: self.client.empty(cap * std::mem::size_of::<u32>()),
+                    var_counts: self.client.empty(cap * std::mem::size_of::<u64>()),
+                    d_count: self.client.create_from_slice(u32::as_bytes(&[0u32])),
+                    h_count: 0,
+                    h_upper: 0,
+                }));
+            match alloc_res {
+                Ok(fl) => self.frontiers[lvl] = Some(fl),
+                Err(_) => return Err("Frontier buffer allocation panicked (OOM)".into()),
+            }
+        }
+
+        let traces_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let traces = self
+                .client
+                .empty(total_trace_slots * TRACE_WORDS * std::mem::size_of::<u32>());
+            let bases = self.client.create_from_slice(u32::as_bytes(&trace_bases));
+            (traces, bases)
+        }));
+        match traces_res {
+            Ok((traces, bases)) => {
+                self.d_frontier_traces = traces;
+                self.d_trace_bases = bases;
+            }
+            Err(_) => return Err("Frontier trace buffer allocation panicked (OOM)".into()),
+        }
+
+        if !Self::probe_buffer_handle(&self.client, &self.d_frontier_traces) {
+            return Err("Failed to bind/probe d_frontier_traces".into());
+        }
+        if let Some(largest_out) = self
+            .frontiers
+            .iter()
+            .flatten()
+            .max_by_key(|fl| fl.out_dims.size())
+            .map(|fl| fl.out_dims.clone())
+        {
+            if !Self::probe_buffer_handle(&self.client, &largest_out) {
+                return Err("Failed to bind/probe frontier out_dims buffer".into());
+            }
+        }
+
+        let reserved = self
+            .client
+            .memory_report(cubecl::MemoryScope::Device)
+            .usage()
+            .bytes_reserved as u64;
+        if reserved > hard_vram_ceiling {
+            return Err(format!(
+                "Reserved VRAM ({} MiB) exceeded safety ceiling ({} MiB)",
+                reserved / (1024 * 1024),
+                hard_vram_ceiling / (1024 * 1024),
+            ));
+        }
+
+        Ok(())
+    }
+
     pub fn new(cache: &Cache, hashset_cache: &HashSetCache) -> Result<Self, String> {
         let client = active_client()?;
 
@@ -357,7 +512,14 @@ impl GpuSearchContext {
         let target_vram_budget = match (user_limit, dev_max) {
             (Some(u), Some(d)) => u.min(d),
             (Some(u), None) => u,
-            (None, Some(d)) => (d as u128 * 90 / 100) as u64,
+            (None, Some(d)) => {
+                let pct_budget = (d as u128 * DEFAULT_VRAM_PCT / 100) as u64;
+                if d > 2 * 1024 * 1024 * 1024 {
+                    pct_budget.min(d)
+                } else {
+                    (d as u128 * 85 / 100) as u64
+                }
+            }
             (None, None) => {
                 return Err(
                     "Device does not report max_memory; set PYSEARCH_VRAM_BUDGET_MB".into(),
@@ -365,7 +527,13 @@ impl GpuSearchContext {
             }
         };
 
-        let max_buf_ceiling = DEFAULT_MAX_BUFFER_MB.saturating_mul(1024 * 1024);
+        let hard_vram_ceiling = match (user_limit, dev_max) {
+            (Some(u), Some(d)) => u.min(d),
+            (Some(u), None) => u,
+            (None, Some(d)) => (d as u128 * HARD_VRAM_PCT / 100) as u64,
+            (None, None) => target_vram_budget,
+        };
+
         let max_single_buf_bytes = match std::env::var("PYSEARCH_MAX_BUFFER_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -373,8 +541,7 @@ impl GpuSearchContext {
         {
             Some(mb) => mb.saturating_mul(1024 * 1024).min(target_vram_budget),
             None => {
-                Self::discover_max_buffer_bytes(&client, target_vram_budget.min(max_buf_ceiling))
-                    .min(max_buf_ceiling)
+                Self::discover_max_buffer_bytes(&client, target_vram_budget)
             }
         };
 
@@ -442,21 +609,21 @@ impl GpuSearchContext {
             client: client.clone(),
             goal_is_binary,
             d_goal,
-            dummy_num,
+            dummy_num: dummy_num.clone(),
             bin_op_masks,
             unary_all_mask,
             unary_leaf_mask,
             cache_levels: (0..MAX_GPU_LEVELS).map(|_| None).collect(),
-            all_cache_out_dims: client.empty(std::mem::size_of::<Num>()),
-            d_cache_lvl_info: client.empty(MAX_GPU_LEVELS * 2 * std::mem::size_of::<u64>()),
+            all_cache_out_dims: dummy_num.clone(),
+            d_cache_lvl_info: dummy_num.clone(),
             flat_cache: Vec::new(),
             level_global_base: vec![0; MAX_LENGTH + 1],
             frontiers: (0..MAX_GPU_LEVELS).map(|_| None).collect(),
             d_frontier_traces: client.empty(TRACE_WORDS * std::mem::size_of::<u32>()),
             d_trace_bases: client.create_from_slice(u32::as_bytes(&trace_bases)),
-            d_hash_bloom: client.empty(std::mem::size_of::<u32>()),
+            d_hash_bloom: dummy_num.clone(),
             bloom_word_mask: 0,
-            d_global_hash: client.empty(HASH_SLOT_WORDS * std::mem::size_of::<u64>()),
+            d_global_hash: dummy_num,
             global_hash_mask: 0,
             d_matches: client.empty(MAX_GPU_MATCHES * MATCH_STRIDE * std::mem::size_of::<u32>()),
             d_match_count: client.create_from_slice(u32::as_bytes(&[0u32])),
@@ -469,48 +636,55 @@ impl GpuSearchContext {
         ctx.rebuild_cache_out_dims(cache);
         ctx.upload_global_hash(cache, hashset_cache)?;
 
+        let _ = ctx.read_u32(&ctx.d_match_count)?;
+        let _ = ctx.client.memory_cleanup();
+
         let first_lvl = MAX_CACHE_LENGTH + 1;
         let end_lvl = MAX_LENGTH.saturating_sub(1);
         if end_lvl > first_lvl {
-            let static_bytes = ctx.static_vram_bytes();
-            let frontier_budget = target_vram_budget.saturating_sub(static_bytes);
+            let static_reserved = ctx.reserved_vram_bytes();
             let n_lvls = end_lvl - first_lvl;
             let first_upper = ctx.first_lvl_max_items(first_lvl);
 
-            let caps = Self::plan_frontier_caps(
-                n_lvls,
-                frontier_budget,
-                max_single_buf_bytes,
-                first_upper,
-            )?;
+            let mut avail_budget = target_vram_budget.saturating_sub(static_reserved);
+            let mut buf_limit = max_single_buf_bytes;
+            let mut last_err = String::new();
 
-            let mut trace_bases = vec![0u32; MAX_GPU_LEVELS];
-            let mut total_trace_slots = 1usize;
+            for _attempt in 0..8 {
+                let planned_budget = avail_budget * POOL_PACKING_PCT / 100;
+                let caps = match Self::plan_frontier_caps(
+                    n_lvls,
+                    planned_budget,
+                    buf_limit,
+                    first_upper,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = e;
+                        break;
+                    }
+                };
 
-            for (idx, &cap) in caps.iter().enumerate() {
-                let lvl = first_lvl + idx;
-                let tail_reserve = (cap / 16).clamp(1, 2_097_152).min(cap / 2);
-                let flush_threshold = cap.saturating_sub(tail_reserve).max(1);
-
-                trace_bases[lvl] = total_trace_slots as u32;
-                total_trace_slots += cap;
-
-                ctx.frontiers[lvl] = Some(FrontierLevelGpu {
-                    cap,
-                    flush_threshold,
-                    trace_base: trace_bases[lvl] as usize,
-                    out_dims: client.empty(GOAL_LEN * cap * std::mem::size_of::<Num>()),
-                    meta: client.empty(cap * std::mem::size_of::<u32>()),
-                    var_counts: client.empty(cap * std::mem::size_of::<u64>()),
-                    d_count: client.create_from_slice(u32::as_bytes(&[0u32])),
-                    h_count: 0,
-                    h_upper: 0,
-                });
+                match ctx.try_allocate_frontiers(first_lvl, &caps, hard_vram_ceiling) {
+                    Ok(()) => {
+                        last_err.clear();
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        ctx.release_frontiers();
+                        let is_vram_ceiling = last_err.contains("safety ceiling");
+                        avail_budget = avail_budget * 85 / 100;
+                        if !is_vram_ceiling && buf_limit > 128 * 1024 * 1024 {
+                            buf_limit = (buf_limit / 2).max(128 * 1024 * 1024);
+                        }
+                    }
+                }
             }
 
-            ctx.d_frontier_traces =
-                client.empty(total_trace_slots * TRACE_WORDS * std::mem::size_of::<u32>());
-            ctx.d_trace_bases = client.create_from_slice(u32::as_bytes(&trace_bases));
+            if !last_err.is_empty() {
+                return Err(last_err);
+            }
         }
 
         Ok(ctx)
@@ -865,6 +1039,19 @@ impl GpuSearchContext {
         if uses_required_vars && Matcher::match_all(final_expr) {
             println!("{final_expr}");
         }
+    }
+}
+
+impl Drop for GpuSearchContext {
+    fn drop(&mut self) {
+        self.release_frontiers();
+        self.cache_levels.clear();
+        self.all_cache_out_dims = self.dummy_num.clone();
+        self.d_cache_lvl_info = self.dummy_num.clone();
+        self.d_hash_bloom = self.dummy_num.clone();
+        self.d_global_hash = self.dummy_num.clone();
+        self.d_matches = self.dummy_num.clone();
+        let _ = self.client.memory_cleanup();
     }
 }
 

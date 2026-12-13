@@ -951,6 +951,15 @@ pub fn k_zero_u32(buf: &mut [u32]) {
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
+pub fn k_probe_buf(buf: &mut [u32], last_idx: usize, ack: &mut [u32]) {
+    if UNIT_POS_X == 0u32 && CUBE_POS_X == 0u32 {
+        buf[0usize] = 0u32;
+        buf[last_idx] = 0u32;
+        ack[0usize] = 1u32;
+    }
+}
+
+#[cube(launch_unchecked, address_type = "dynamic")]
 pub fn k_unary_leaf(
     #[comptime] unary_all_mask: u64,
     #[comptime] unary_leaf_mask: u64,
