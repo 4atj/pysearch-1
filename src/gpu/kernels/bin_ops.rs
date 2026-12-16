@@ -41,6 +41,7 @@ pub(super) fn leaf_fast_dir(
     inner_num_buckets: usize,
     inner_out0_hash_mask: u32,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -137,6 +138,7 @@ pub(super) fn leaf_fast_dir(
                                 inner_vc_buf,
                                 inner_global_id_base,
                                 goal,
+                                inputs,
                                 frontier_traces,
                                 trace_bases,
                                 matches,
@@ -179,6 +181,7 @@ pub(super) fn bucket_scan_eval_op(
     inner_vc_buf: &[u64],
     inner_global_id_base: u32,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -199,7 +202,7 @@ pub(super) fn bucket_scan_eval_op(
                     bi = tile_len;
                 } else {
                     let r0 = gpu_bin_apply_(op_pos, outer_out0, b0);
-                    if r0.ok && gpu_dim0_matches(r0.val, goal0) {
+                    if r0.ok && gpu_dim0_matches(r0.val, goal, inputs) {
                         check_leaf_bucket(
                             op_pos,
                             is_root,
@@ -223,6 +226,7 @@ pub(super) fn bucket_scan_eval_op(
                             inner_vc_buf,
                             inner_global_id_base,
                             goal,
+                            inputs,
                             frontier_traces,
                             trace_bases,
                             matches,
@@ -238,7 +242,7 @@ pub(super) fn bucket_scan_eval_op(
                 let l0 = if is_bwd { b0 } else { outer_out0 };
                 let rr0 = if is_bwd { outer_out0 } else { b0 };
                 let r0 = gpu_bin_apply_(op_pos, l0, rr0);
-                if r0.ok && gpu_dim0_matches(r0.val, goal0) {
+                if r0.ok && gpu_dim0_matches(r0.val, goal, inputs) {
                     check_leaf_bucket(
                         op_pos,
                         is_root,
@@ -262,6 +266,7 @@ pub(super) fn bucket_scan_eval_op(
                         inner_vc_buf,
                         inner_global_id_base,
                         goal,
+                        inputs,
                         frontier_traces,
                         trace_bases,
                         matches,
@@ -278,7 +283,7 @@ pub(super) fn flat_leaf_eval_op(
     #[comptime] op_pos: usize,
     is_root: bool,
     is_backward: bool,
-    goal0: Num,
+    _goal0: Num,
     outer_out0: Num,
     outer_meta: u32,
     outer_vc: u64,
@@ -297,6 +302,7 @@ pub(super) fn flat_leaf_eval_op(
     cache_out_dims: &[Num],
     outer_dims: &[Num],
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -312,7 +318,7 @@ pub(super) fn flat_leaf_eval_op(
         let l0 = if is_backward { inner_out0 } else { outer_out0 };
         let rr0 = if is_backward { outer_out0 } else { inner_out0 };
         let r0 = gpu_bin_apply_(op_pos, l0, rr0);
-        if r0.ok && gpu_dim0_matches(r0.val, goal0) {
+        if r0.ok && gpu_dim0_matches(r0.val, goal, inputs) {
             let l_is_f = if is_backward { false } else { !is_root };
             let r_is_f = if is_backward { !is_root } else { false };
             let lb = if is_backward { inner_base } else { outer_base };
@@ -349,6 +355,7 @@ pub(super) fn flat_leaf_eval_op(
                 ri,
                 r0.val,
                 goal,
+                inputs,
                 op_idx,
                 el_meta,
                 er_meta,
@@ -421,6 +428,7 @@ pub(super) fn preleaf_unary_op_dir(
     cache_out_dims: &[Num],
     l_dims: &[Num],
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -437,7 +445,7 @@ pub(super) fn preleaf_unary_op_dir(
         let rr0 = if is_bwd { l_out0 } else { r0 };
         let res0 = gpu_bin_apply_(op_pos, l0, rr0);
         if res0.ok {
-            if gpu_dim0_matches(res0.val, goal0) {
+            if gpu_dim0_matches(res0.val, goal, inputs) {
                 let l_is_f = if is_bwd { false } else { !is_root };
                 let r_is_f = if is_bwd { !is_root } else { false };
                 let lb = if is_bwd { r_base } else { l_base };
@@ -466,6 +474,7 @@ pub(super) fn preleaf_unary_op_dir(
                     ri,
                     res0.val,
                     goal,
+                    inputs,
                     op_idx,
                     el_meta,
                     er_meta,
@@ -550,6 +559,7 @@ pub(super) fn preleaf_unary_op_dir(
                 cache_out_dims,
                 l_dims,
                 goal,
+                inputs,
                 frontier_traces,
                 trace_bases,
                 matches,

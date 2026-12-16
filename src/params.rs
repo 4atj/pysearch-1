@@ -60,23 +60,23 @@ impl GpuMatcher {
         GpuMatcher {}
     }
 
-    pub fn match_one(&mut self, _index: usize, output: Num, goal_val: Num) -> bool {
-        output == goal_val
+    pub fn match_one(&mut self, index: usize, output: Num, goal: &[Num], _inputs: &[Num]) -> bool {
+        output == goal[index]
     }
 
-    pub fn match_all(&mut self, output: &mut Array<Num>, goal: &[Num]) -> bool {
+    pub fn match_all(&mut self, output: &mut Array<Num>, goal: &[Num], inputs: &[Num]) -> bool {
         let mut ok = true;
         if comptime!(crate::gpu::UNROLL_GOAL_ARRAYS) {
             #[unroll]
             for d in 0usize..comptime!(GOAL.len()) {
-                if ok && !self.match_one(d, output[d], goal[d]) {
+                if ok && !self.match_one(d, output[d], goal, inputs) {
                     ok = false;
                 }
             }
         } else {
             let mut d = 0usize;
             while ok && d < comptime!(GOAL.len()) {
-                if !self.match_one(d, output[d], goal[d]) {
+                if !self.match_one(d, output[d], goal, inputs) {
                     ok = false;
                 }
                 d += 1usize;
@@ -93,6 +93,8 @@ impl GpuMatcher {
         _er_meta: u32,
         _el_vc: u64,
         _er_vc: u64,
+        _goal: &[Num],
+        _inputs: &[Num],
     ) -> bool {
         true
     }

@@ -37,7 +37,7 @@ fn check_unary_or_parens_leaf_match(
     #[comptime] mode: usize,
     #[comptime] op1_pos: usize,
     #[comptime] op2_pos: usize,
-    goal0: Num,
+    _goal0: Num,
     v0: Num,
     i: usize,
     cache_out_dims: &[Num],
@@ -45,6 +45,7 @@ fn check_unary_or_parens_leaf_match(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    inputs: &[Num],
     final_op_idx: u8,
     er_meta: u32,
     er_vc: u64,
@@ -52,7 +53,7 @@ fn check_unary_or_parens_leaf_match(
     let mut ok = true;
     let mut m = GpuMatcher::new();
     if comptime!(Matcher::EXACT_GOAL || Matcher::MATCH_1BY1 || GPU_BUCKETING) {
-        ok = m.match_one(0usize, v0, goal0);
+        ok = m.match_one(0usize, v0, goal, inputs);
     }
 
     if ok {
@@ -71,7 +72,7 @@ fn check_unary_or_parens_leaf_match(
                             d,
                         );
                         let res = eval_unary_mode(mode, op1_pos, op2_pos, v);
-                        if !m.match_one(d, res, goal[d]) {
+                        if !m.match_one(d, res, goal, inputs) {
                             ok = false;
                         }
                     }
@@ -89,14 +90,23 @@ fn check_unary_or_parens_leaf_match(
                         d,
                     );
                     let res = eval_unary_mode(mode, op1_pos, op2_pos, v);
-                    if !m.match_one(d, res, goal[d]) {
+                    if !m.match_one(d, res, goal, inputs) {
                         ok = false;
                     }
                     d += 1usize;
                 }
             }
             if ok {
-                ok = m.match_final(false, final_op_idx, 0u32, er_meta, 0u64, er_vc);
+                ok = m.match_final(
+                    false,
+                    final_op_idx,
+                    0u32,
+                    er_meta,
+                    0u64,
+                    er_vc,
+                    goal,
+                    inputs,
+                );
             }
         } else {
             let mut out_buf = Array::<Num>::new(comptime!(GOAL_LEN));
@@ -132,6 +142,7 @@ fn check_unary_or_parens_leaf_match(
             ok = gpu_match_vec(
                 &mut out_buf,
                 goal,
+                inputs,
                 false,
                 final_op_idx,
                 0u32,
@@ -161,6 +172,7 @@ fn check_unary_leaf_step2(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -191,6 +203,7 @@ fn check_unary_leaf_step2(
         src_base,
         src_stride,
         goal,
+        inputs,
         op2_idx,
         step1_meta,
         src_vc,
@@ -244,6 +257,7 @@ fn check_unary_leaf_step1(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -267,6 +281,7 @@ fn check_unary_leaf_step1(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 op1_idx,
                 src_meta,
                 src_vc,
@@ -317,6 +332,7 @@ fn check_unary_leaf_step1(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 frontier_traces,
                 trace_bases,
                 matches,
@@ -332,7 +348,7 @@ fn preleaf_unary_tail_check(
     is_bwd: bool,
     #[comptime] op_pos: usize,
     #[comptime] uop_pos: usize,
-    goal0: Num,
+    _goal0: Num,
     res0_val: Num,
     l_id: u32,
     r_id: u32,
@@ -348,6 +364,7 @@ fn preleaf_unary_tail_check(
     cache_out_dims: &[Num],
     l_dims: &[Num],
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -356,7 +373,7 @@ fn preleaf_unary_tail_check(
     let op_idx = comptime!(OP_BINARY_INDEX_TABLE[op_pos].raw());
     let u_op_idx = comptime!(OP_UNARY_INDEX_TABLE[uop_pos].raw());
     let u0 = gpu_unary_apply_(uop_pos, res0_val);
-    if gpu_dim0_matches(u0, goal0) {
+    if gpu_dim0_matches(u0, goal, inputs) {
         let l_is_f = if is_bwd { false } else { !is_root };
         let r_is_f = if is_bwd { !is_root } else { false };
         let lb = if is_bwd { r_base } else { l_base };
@@ -381,6 +398,7 @@ fn preleaf_unary_tail_check(
             ri,
             u0,
             goal,
+            inputs,
             u_op_idx,
             0u32,
             bin_meta,
@@ -450,6 +468,7 @@ fn unary_emit_op(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    inputs: &[Num],
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -492,7 +511,11 @@ fn unary_emit_op(
                 out_buf[d] = gpu_unary_apply_(uop_pos, v);
             }
         }
-        if req_vars && gpu_match_vec(out_buf, goal, false, op_idx, 0u32, src_meta, 0u64, src_vc) {
+        if req_vars
+            && gpu_match_vec(
+                out_buf, goal, inputs, false, op_idx, 0u32, src_meta, 0u64, src_vc,
+            )
+        {
             if is_root {
                 record_root_match(
                     comptime!(KIND_ROOT_UNARY),
@@ -573,6 +596,7 @@ fn parens_unary_leaf_op(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -602,6 +626,7 @@ fn parens_unary_leaf_op(
         src_base,
         src_stride,
         goal,
+        inputs,
         u_op_idx,
         parens_meta,
         src_vc,
@@ -654,7 +679,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num],
+            goal: &[Num], inputs: &[Num],
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -680,7 +705,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             src_dims,
                             src_base,
                             src_stride,
-                            goal,
+                            goal, inputs,
                             frontier_traces,
                             trace_bases,
                             matches,
@@ -710,7 +735,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num],
+            goal: &[Num], inputs: &[Num],
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -737,7 +762,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             src_dims,
                             src_base,
                             src_stride,
-                            goal,
+                            goal, inputs,
                             frontier_traces,
                             trace_bases,
                             matches,
@@ -770,7 +795,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             j: usize,
             cache_out_dims: &[Num],
             l_dims: &[Num],
-            goal: &[Num],
+            goal: &[Num], inputs: &[Num],
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -801,7 +826,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             j,
                             cache_out_dims,
                             l_dims,
-                            goal,
+                            goal, inputs,
                             frontier_traces,
                             trace_bases,
                             matches,
@@ -836,7 +861,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num],
+            goal: &[Num], inputs: &[Num],
             dst_dims: &mut [Num],
             dst_meta: &mut [u32],
             dst_vc: &mut [u64],
@@ -873,7 +898,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                         src_dims,
                         src_base,
                         src_stride,
-                        goal,
+                        goal, inputs,
                         dst_dims,
                         dst_meta,
                         dst_vc,
@@ -906,7 +931,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num],
+            goal: &[Num], inputs: &[Num],
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -930,7 +955,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
                             src_dims,
                             src_base,
                             src_stride,
-                            goal,
+                            goal, inputs,
                             frontier_traces,
                             trace_bases,
                             matches,
@@ -977,6 +1002,7 @@ pub fn k_unary_leaf(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1016,6 +1042,7 @@ pub fn k_unary_leaf(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 frontier_traces,
                 trace_bases,
                 matches,
@@ -1047,6 +1074,7 @@ pub fn k_unary_emit(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
+    inputs: &[Num],
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -1102,6 +1130,7 @@ pub fn k_unary_emit(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 dst_dims,
                 dst_meta,
                 dst_vc,
@@ -1133,6 +1162,7 @@ pub fn k_parens_unary_leaf(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1168,6 +1198,7 @@ pub fn k_parens_unary_leaf(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 p_op,
                 src_meta,
                 src_vc,
@@ -1216,6 +1247,7 @@ pub fn k_parens_unary_leaf(
                 src_base,
                 src_stride,
                 goal,
+                inputs,
                 frontier_traces,
                 trace_bases,
                 matches,
@@ -1246,6 +1278,7 @@ pub fn k_parens_emit(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
+    inputs: &[Num],
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -1305,6 +1338,7 @@ pub fn k_parens_emit(
                 && gpu_match_vec(
                     &mut out_buf,
                     goal,
+                    inputs,
                     false,
                     p_op,
                     0u32,

@@ -121,6 +121,7 @@ pub struct GpuSearchContext {
     client: Client,
     goal_is_binary: bool,
     d_goal: Handle,
+    d_inputs: Handle,
     dummy_num: Handle,
 
     bin_op_masks: [[u64; MAX_OP_LEN]; NUM_MODES],
@@ -200,6 +201,7 @@ impl GpuSearchContext {
 
     fn static_vram_bytes(&self) -> u64 {
         let mut total = self.d_goal.size()
+            + self.d_inputs.size()
             + self.dummy_num.size()
             + self.all_cache_out_dims.size()
             + self.d_cache_lvl_info.size()
@@ -636,6 +638,11 @@ impl GpuSearchContext {
             .unwrap_or(true);
 
         let d_goal = client.create_from_slice(Num::as_bytes(GOAL));
+        let flat_inputs: Vec<Num> = INPUTS
+            .iter()
+            .flat_map(|inp| inp.vec.iter().copied())
+            .collect();
+        let d_inputs = client.create_from_slice(Num::as_bytes(&flat_inputs));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
         let trace_bases = vec![0u32; MAX_GPU_LEVELS];
 
@@ -643,6 +650,7 @@ impl GpuSearchContext {
             client: client.clone(),
             goal_is_binary,
             d_goal,
+            d_inputs,
             dummy_num: dummy_num.clone(),
             bin_op_masks,
             unary_all_mask,

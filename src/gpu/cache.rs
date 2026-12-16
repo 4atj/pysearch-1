@@ -230,7 +230,7 @@ impl GpuSearchContext {
         // hashset winners: a duplicate with the same output and
         // prec >= the candidate's dominates it, as in the CPU prune.
         let n_entries = self.flat_cache.len();
-        let cap = (n_entries + 1).next_power_of_two();
+        let cap = (n_entries * 2).max(16).next_power_of_two();
         let mask = (cap - 1) as u32;
         let mut slots = vec![GLOBAL_HASH_EMPTY; cap * HASH_SLOT_WORDS];
 

@@ -410,6 +410,7 @@ pub(super) fn check_bin_tail_match(
     r_idx: usize,
     r0_val: Num,
     goal: &[Num],
+    inputs: &[Num],
     final_op_idx: u8,
     el_meta: u32,
     er_meta: u32,
@@ -419,7 +420,7 @@ pub(super) fn check_bin_tail_match(
     let mut ok = true;
     if comptime!(Matcher::MATCH_1BY1) {
         let mut m = GpuMatcher::new();
-        if !m.match_one(0usize, r0_val, goal[0usize]) {
+        if !m.match_one(0usize, r0_val, goal, inputs) {
             ok = false;
         }
         if comptime!(UNROLL_GOAL_DIMS) {
@@ -442,7 +443,7 @@ pub(super) fn check_bin_tail_match(
                         r_idx,
                         d,
                     );
-                    if !r.ok || !m.match_one(d, r.val, goal[d]) {
+                    if !r.ok || !m.match_one(d, r.val, goal, inputs) {
                         ok = false;
                     }
                 }
@@ -466,7 +467,7 @@ pub(super) fn check_bin_tail_match(
                     r_idx,
                     d,
                 );
-                if !r.ok || !m.match_one(d, r.val, goal[d]) {
+                if !r.ok || !m.match_one(d, r.val, goal, inputs) {
                     ok = false;
                 }
                 d += 1usize;
@@ -480,6 +481,8 @@ pub(super) fn check_bin_tail_match(
                 er_meta,
                 el_vc,
                 er_vc,
+                goal,
+                inputs,
             );
         }
     } else {
@@ -543,6 +546,7 @@ pub(super) fn check_bin_tail_match(
             ok = gpu_match_vec(
                 &mut out_buf,
                 goal,
+                inputs,
                 comptime!(!has_unary),
                 final_op_idx,
                 el_meta,
@@ -579,6 +583,7 @@ pub(super) fn check_leaf_bucket(
     inner_vc_buf: &[u64],
     inner_global_id_base: u32,
     goal: &[Num],
+    inputs: &[Num],
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -636,6 +641,7 @@ pub(super) fn check_leaf_bucket(
                         ri,
                         r0_val,
                         goal,
+                        inputs,
                         op_idx,
                         el_meta,
                         er_meta,
