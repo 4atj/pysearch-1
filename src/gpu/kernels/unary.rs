@@ -176,6 +176,7 @@ fn check_unary_leaf_step2(
         meta_ok_before_kw(src_meta),
         true,
         u8::cast_from(src_level_or_len + 1u32),
+        src_vc,
     );
     if check_unary_or_parens_leaf_match(
         is_root,
@@ -586,6 +587,7 @@ fn parens_unary_leaf_op(
         true,
         true,
         u8::cast_from(target_len),
+        src_vc,
     );
     if check_unary_or_parens_leaf_match(
         is_root,
@@ -989,10 +991,10 @@ pub fn k_unary_leaf(
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
     while i < src_count {
-        let src_vc = src_vc_buf[i];
+        let src_meta = src_meta_buf[i];
+        let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len) && gpu_uses_required_vars(src_vc) {
             let src_out0 = load_src_out0(is_root, cache_out_dims, src_dims, src_base, i);
-            let src_meta = src_meta_buf[i];
             let src_id = load_src_id(is_root, src_global_id_base, i);
             let sprec = meta_prec(src_meta);
             dispatch_unary_leaf_item(
@@ -1064,9 +1066,9 @@ pub fn k_unary_emit(
 
     while tid < src_batch {
         let i = src_start + tid;
-        let src_vc = src_vc_buf[i];
+        let src_meta = src_meta_buf[i];
+        let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len) {
-            let src_meta = src_meta_buf[i];
             let req_vars = gpu_uses_required_vars(src_vc);
             let sprec = meta_prec(src_meta);
             let ok_bef = meta_ok_before_kw(src_meta);
@@ -1146,7 +1148,7 @@ pub fn k_parens_unary_leaf(
 
     while i < src_count {
         let src_meta = src_meta_buf[i];
-        let src_vc = src_vc_buf[i];
+        let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len)
             && meta_op_idx(src_meta) < p_op
             && gpu_uses_required_vars(src_vc)
@@ -1266,7 +1268,7 @@ pub fn k_parens_emit(
     while tid < src_batch {
         let i = src_start + tid;
         let src_meta = src_meta_buf[i];
-        let src_vc = src_vc_buf[i];
+        let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len) && meta_op_idx(src_meta) < p_op {
             let mut out_buf = Array::<Num>::new(comptime!(GOAL_LEN));
             if comptime!(UNROLL_GOAL_ARRAYS) {

@@ -37,7 +37,7 @@ pub(super) fn leaf_fast_dir(
     inner_global_id_base: u32,
     inner_bkt_out0: &[Num],
     inner_bkt_ranges: &[u64],
-    inner_out0_hash: &[u32],
+    inner_out0_hash: &[u64],
     inner_num_buckets: usize,
     inner_out0_hash_mask: u32,
     goal: &[Num],
@@ -518,6 +518,7 @@ pub(super) fn preleaf_unary_op_dir(
             } else {
                 meta_ok_after_kw(l_meta)
             };
+            let bin_vc = l_vc + r_vc;
             let bin_meta = pack_meta(
                 comptime!(BINARY_OPERATORS[op_pos].prec),
                 op_idx,
@@ -525,8 +526,8 @@ pub(super) fn preleaf_unary_op_dir(
                 ok_bef,
                 ok_aft,
                 u8::cast_from(target_len),
+                bin_vc,
             );
-            let bin_vc = l_vc + r_vc;
             dispatch_preleaf_unary(
                 is_root,
                 is_bwd,

@@ -109,6 +109,12 @@ struct FrontierLevelGpu {
     d_count: Handle,
     h_count: usize,
     h_upper: u64,
+    // True iff h_count == h_upper == device-side count, i.e. no emit
+    // batch has been enqueued since the last sync/reset/alloc. Emit
+    // increments are worst-case (direct) or can_apply counts (count
+    // path, which overcounts actual emits), so any emit clears it.
+    // While exact, sync_frontier_count readbacks are redundant.
+    exact: bool,
 }
 
 pub struct GpuSearchContext {
@@ -125,7 +131,6 @@ pub struct GpuSearchContext {
     all_cache_out_dims: Handle,
     d_cache_lvl_info: Handle,
     flat_cache: Vec<(usize, usize)>,
-    level_global_base: Vec<u32>,
 
     frontiers: Vec<Option<FrontierLevelGpu>>,
     d_frontier_traces: Handle,
@@ -139,6 +144,20 @@ pub struct GpuSearchContext {
     d_matches: Handle,
     d_match_count: Handle,
     d_cand_count: Handle,
+    // Within-frontier dedupe scratch, allocated lazily (grow-only) by
+    // `ensure_dedupe_scratch`: mark table (owner_idx+1 slots, 0 = empty),
+    // one keep flag per item, fixed-size compaction chunk buffers, and
+    // the single-word survivor counter read back per chunk.
+    dedupe_enabled: bool,
+    d_dedupe_table: Handle,
+    dedupe_table_len: usize,
+    d_dedupe_keep: Handle,
+    dedupe_keep_len: usize,
+    d_dedupe_out: Handle,
+    d_dedupe_chunk_dims: Handle,
+    d_dedupe_chunk_meta: Handle,
+    d_dedupe_chunk_vc: Handle,
+    d_dedupe_chunk_traces: Handle,
 }
 
 impl GpuSearchContext {
@@ -176,67 +195,8 @@ impl GpuSearchContext {
         .unwrap_or(false)
     }
 
-    fn discover_max_buffer_bytes(client: &Client, upper_limit: u64) -> u64 {
-        let min_probe: u64 = 16 * 1024 * 1024;
-        let upper = ((upper_limit.max(min_probe)) / 4) * 4;
-
-        let can_alloc = |bytes: u64| -> bool {
-            let aligned = (bytes / 4) * 4;
-            let Ok(sz) = usize::try_from(aligned) else {
-                return false;
-            };
-            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let h = client.empty(sz);
-                Self::probe_buffer_handle(client, &h)
-            }))
-            .unwrap_or(false);
-            let _ = client.memory_cleanup();
-            ok
-        };
-
-        let mut lo = min_probe;
-        if !can_alloc(lo) {
-            while lo > 1024 * 1024 && !can_alloc(lo) {
-                lo /= 2;
-            }
-            return lo;
-        }
-
-        let mut hi = upper;
-        let mut hi_known_failed = false;
-        let mut next = lo.saturating_mul(2);
-        while next <= upper {
-            if can_alloc(next) {
-                lo = next;
-                next = next.saturating_mul(2);
-            } else {
-                hi = next;
-                hi_known_failed = true;
-                break;
-            }
-        }
-        if lo == upper || hi <= lo {
-            return lo;
-        }
-        if !hi_known_failed && can_alloc(upper) {
-            return upper;
-        }
-
-        let granularity = 16 * 1024 * 1024;
-        while hi.saturating_sub(lo) > granularity {
-            let mid = lo + (hi - lo) / 2;
-            let probe = ((mid / granularity) * granularity).max(lo + granularity);
-            if probe >= hi {
-                break;
-            }
-            if can_alloc(probe) {
-                lo = probe;
-            } else {
-                hi = probe;
-            }
-        }
-        lo
-    }
+    // No upfront VRAM probing: allocation failure is handled in `new` by
+    // retrying with a halved single-buffer limit / shrunk budget.
 
     fn static_vram_bytes(&self) -> u64 {
         let mut total = self.d_goal.size()
@@ -248,7 +208,14 @@ impl GpuSearchContext {
             + self.d_global_hash.size()
             + self.d_matches.size()
             + self.d_match_count.size()
-            + self.d_cand_count.size();
+            + self.d_cand_count.size()
+            + self.d_dedupe_table.size()
+            + self.d_dedupe_keep.size()
+            + self.d_dedupe_out.size()
+            + self.d_dedupe_chunk_dims.size()
+            + self.d_dedupe_chunk_meta.size()
+            + self.d_dedupe_chunk_vc.size()
+            + self.d_dedupe_chunk_traces.size();
 
         for cl in self.cache_levels.iter().flatten() {
             total += cl.meta.size()
@@ -315,11 +282,45 @@ impl GpuSearchContext {
         total
     }
 
+    // Raise caps[idx] to `want`, funded by deeper levels first
+    // (deepest donor first). Donors keep `desired_floor` on the first
+    // pass, then a single block; if both passes cannot fund `want`, the
+    // raise is reduced accordingly.
+    fn raise_cap(
+        caps: &mut [usize],
+        upper: &[usize],
+        idx: usize,
+        want: usize,
+        desired_floor: usize,
+    ) {
+        if caps[idx] >= want {
+            return;
+        }
+        let mut need = want - caps[idx];
+        caps[idx] = want;
+        for keep_floor in [desired_floor, BLOCK_SIZE] {
+            if need == 0 {
+                break;
+            }
+            for i in (idx + 1..caps.len()).rev() {
+                if need == 0 {
+                    break;
+                }
+                let keep = keep_floor.min(upper[i]);
+                let take = caps[i].saturating_sub(keep).min(need);
+                caps[i] -= take;
+                need -= take;
+            }
+        }
+        caps[idx] -= need;
+    }
+
     fn plan_frontier_caps(
         n_lvls: usize,
         frontier_budget: u64,
         max_single_buf_bytes: u64,
         first_lvl_upper: u64,
+        cache_growth: f64,
     ) -> Result<Vec<usize>, String> {
         let per_item_out_dims = (GOAL_LEN * std::mem::size_of::<Num>()) as u64;
         let per_item_level = per_item_out_dims
@@ -363,7 +364,15 @@ impl GpuSearchContext {
         let mut caps: Vec<usize> = (0..n_lvls).map(|i| desired_floor.min(upper[i])).collect();
         let mut remaining = total_slots.saturating_sub(caps.iter().sum::<usize>());
 
-        let weights: Vec<f64> = (0..n_lvls).map(|i| 3.0_f64.powi(i as i32)).collect();
+        // Geometric weights from the host cache's growth rate
+        // (successive-level count ratios, computed by the caller):
+        // deeper frontiers hold exponentially more raw expressions,
+        // so caps grow by that factor per level. Only the ratio
+        // between successive weights matters (the loop below
+        // normalizes by total active weight). The first level gets
+        // no worst-case raise (see the guarantee comment below); its
+        // upper bound above still caps it at first_need.
+        let weights: Vec<f64> = (0..n_lvls).map(|i| cache_growth.powi(i as i32)).collect();
         while remaining > 0 {
             let active_weight: f64 = (0..n_lvls)
                 .filter(|&i| caps[i] < upper[i])
@@ -397,6 +406,21 @@ impl GpuSearchContext {
                 }
                 break;
             }
+        }
+
+        // Guarantee funded by the deepest levels first (see raise_cap):
+        // the second frontier gets at least min(total/20, 16.7M)
+        // (capped by its upper bound). The first frontier gets no
+        // worst-case raise: host emit batches are sized by free slots
+        // (ensure_frontier_space), so a measured-size cap stays
+        // correct, and its upper bound above still caps it at
+        // first_need.
+        if n_lvls >= 2 {
+            let lvl1_need = (total_slots / 20)
+                .min(DEDUPE_SLICE_ITEMS)
+                .max(BLOCK_SIZE)
+                .min(upper[1]);
+            Self::raise_cap(&mut caps, &upper, 1, lvl1_need, desired_floor);
         }
 
         for (i, c) in caps.iter_mut().enumerate() {
@@ -445,6 +469,7 @@ impl GpuSearchContext {
                     d_count: self.client.create_from_slice(u32::as_bytes(&[0u32])),
                     h_count: 0,
                     h_upper: 0,
+                    exact: true,
                 }));
             match alloc_res {
                 Ok(fl) => self.frontiers[lvl] = Some(fl),
@@ -540,9 +565,7 @@ impl GpuSearchContext {
             .filter(|&mb| mb > 0)
         {
             Some(mb) => mb.saturating_mul(1024 * 1024).min(target_vram_budget),
-            None => {
-                Self::discover_max_buffer_bytes(&client, target_vram_budget)
-            }
+            None => target_vram_budget,
         };
 
         let goal_is_binary = !Matcher::EXACT_GOAL
@@ -601,6 +624,17 @@ impl GpuSearchContext {
             }
         }
 
+        // Kill switch for flush dedupe (debugging): on by default;
+        // `PYSEARCH_GPU_DEDUPE=0` (also false/off/no) disables it.
+        let dedupe_enabled = std::env::var("PYSEARCH_GPU_DEDUPE")
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(true);
+
         let d_goal = client.create_from_slice(Num::as_bytes(GOAL));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
         let trace_bases = vec![0u32; MAX_GPU_LEVELS];
@@ -617,17 +651,26 @@ impl GpuSearchContext {
             all_cache_out_dims: dummy_num.clone(),
             d_cache_lvl_info: dummy_num.clone(),
             flat_cache: Vec::new(),
-            level_global_base: vec![0; MAX_LENGTH + 1],
             frontiers: (0..MAX_GPU_LEVELS).map(|_| None).collect(),
             d_frontier_traces: client.empty(TRACE_WORDS * std::mem::size_of::<u32>()),
             d_trace_bases: client.create_from_slice(u32::as_bytes(&trace_bases)),
             d_hash_bloom: dummy_num.clone(),
             bloom_word_mask: 0,
-            d_global_hash: dummy_num,
+            d_global_hash: dummy_num.clone(),
             global_hash_mask: 0,
             d_matches: client.empty(MAX_GPU_MATCHES * MATCH_STRIDE * std::mem::size_of::<u32>()),
             d_match_count: client.create_from_slice(u32::as_bytes(&[0u32])),
             d_cand_count: client.create_from_slice(u32::as_bytes(&[0u32])),
+            dedupe_enabled,
+            d_dedupe_table: dummy_num.clone(),
+            dedupe_table_len: 0,
+            d_dedupe_keep: dummy_num.clone(),
+            dedupe_keep_len: 0,
+            d_dedupe_out: client.create_from_slice(u32::as_bytes(&[0u32])),
+            d_dedupe_chunk_dims: dummy_num.clone(),
+            d_dedupe_chunk_meta: dummy_num.clone(),
+            d_dedupe_chunk_vc: dummy_num.clone(),
+            d_dedupe_chunk_traces: dummy_num.clone(),
         };
 
         for lvl in 1..cache.len() {
@@ -645,6 +688,26 @@ impl GpuSearchContext {
             let static_reserved = ctx.reserved_vram_bytes();
             let n_lvls = end_lvl - first_lvl;
             let first_upper = ctx.first_lvl_max_items(first_lvl);
+            // Cache growth rate for the frontier distribution:
+            // geometric mean of successive host-cache level count ratios,
+            // clamped to a sane range (low levels are literal-dominated
+            // and can spike); defaults to 2.0 when no ratio is available.
+            let cache_growth = {
+                let mut log_sum = 0.0f64;
+                let mut n_ratios = 0usize;
+                for w in cache.windows(2) {
+                    let (prev, cur) = (w[0].exprs.len(), w[1].exprs.len());
+                    if prev > 0 && cur > 0 {
+                        log_sum += (cur as f64 / prev as f64).ln();
+                        n_ratios += 1;
+                    }
+                }
+                if n_ratios > 0 {
+                    (log_sum / n_ratios as f64).exp().clamp(1.5, 3.0)
+                } else {
+                    2.0
+                }
+            };
 
             let mut avail_budget = target_vram_budget.saturating_sub(static_reserved);
             let mut buf_limit = max_single_buf_bytes;
@@ -657,6 +720,7 @@ impl GpuSearchContext {
                     planned_budget,
                     buf_limit,
                     first_upper,
+                    cache_growth,
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -775,8 +839,23 @@ impl GpuSearchContext {
         {
             return Ok(());
         }
-        self.sync_frontier_count(cur_len)?;
+        // Skip the readback when exact: h_count already equals the
+        // device count (maintained == h_upper in exact states).
+        if !self.frontiers[cur_len].as_ref().unwrap().exact {
+            self.sync_frontier_count(cur_len)?;
+        }
         let count = self.frontiers[cur_len].as_ref().unwrap().h_count;
+        if count == 0 {
+            self.frontiers[cur_len].as_mut().unwrap().h_upper = 0;
+            return Ok(());
+        }
+
+        // Dedupe in place here: no live downstream item references this
+        // level's slots yet (downstream items are created only by the
+        // flushes below; earlier batches were flushed and reset), and
+        // matches recorded earlier are already materialised in
+        // `d_matches`. No-op when disabled/out of range.
+        let count = self.dedupe_frontier_level(cur_len, count)?;
         if count == 0 {
             self.frontiers[cur_len].as_mut().unwrap().h_upper = 0;
             return Ok(());
@@ -804,7 +883,7 @@ impl GpuSearchContext {
                     let leaf_mask = self.op_mask(op_len, next_len, true, false);
                     let fuse_now = want_fused_unary && !did_unary && leaf_mask != 0;
                     self.launch_bin_leaf(
-                        false, false, cur_len, count, r_len, next_len, op_len, fuse_now,
+                        false, false, cur_len, count, r_len, next_len, op_len, fuse_now, false,
                     );
                     if fuse_now {
                         did_unary = true;
@@ -869,9 +948,32 @@ impl GpuSearchContext {
                     } else {
                         (k, k_count, r_len)
                     };
-                    self.launch_bin_leaf(
-                        true, swap_oi, outer_lvl, outer_cnt, inner_lvl, n, op_len, false,
-                    );
+                    // The mirror split (k2 = r_len, r2 = k) traverses the
+                    // same unordered pair. When both iterations choose the
+                    // same (outer, inner) levels (the common case: the
+                    // swap rule puts the larger-count level outer), one
+                    // both-directions leaf launch from the k < r_len
+                    // iteration covers both splits — the directions differ
+                    // only in the direction flag — and the mirror skips
+                    // only its leaf launch (its nonleaf emit is unaffected).
+                    // Singleton splits and unequal large pairs keep the
+                    // single-direction launch.
+                    let p_swap = r_count < SWAP_OUTER_INNER_THRESHOLD && k_count > r_count;
+                    let (p_outer, p_inner) = if p_swap { (k, r_len) } else { (r_len, k) };
+                    let mergeable = k != r_len && p_outer == outer_lvl && p_inner == inner_lvl;
+                    if !(mergeable && k > r_len) {
+                        self.launch_bin_leaf(
+                            true,
+                            swap_oi,
+                            outer_lvl,
+                            outer_cnt,
+                            inner_lvl,
+                            n,
+                            op_len,
+                            false,
+                            mergeable && k < r_len,
+                        );
+                    }
                 }
                 if n < MAX_LENGTH && self.has_any_ops(op_len, n, false) {
                     self.emit_bin_nonleaf_batched(true, k, k_count, r_len, n, op_len)?;
@@ -1051,6 +1153,13 @@ impl Drop for GpuSearchContext {
         self.d_hash_bloom = self.dummy_num.clone();
         self.d_global_hash = self.dummy_num.clone();
         self.d_matches = self.dummy_num.clone();
+        self.d_dedupe_table = self.dummy_num.clone();
+        self.d_dedupe_keep = self.dummy_num.clone();
+        self.d_dedupe_out = self.dummy_num.clone();
+        self.d_dedupe_chunk_dims = self.dummy_num.clone();
+        self.d_dedupe_chunk_meta = self.dummy_num.clone();
+        self.d_dedupe_chunk_vc = self.dummy_num.clone();
+        self.d_dedupe_chunk_traces = self.dummy_num.clone();
         let _ = self.client.memory_cleanup();
     }
 }

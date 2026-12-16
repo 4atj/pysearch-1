@@ -177,6 +177,19 @@ impl GpuBinaryOp for OpBitShl {
                 if goal0 == zero {
                     cls = comptime!(CLS_BUCKET_SCAN);
                 }
+            } else if goal0 != zero {
+                // Nonzero goal0: at most one matching shift t (wrapped
+                // result nonzero => tz(uf)+t == tz(ug)); return it as an
+                // explicit target instead of the 32-iteration scan.
+                // goal0 == 0 keeps the scan (many shifts can match).
+                let tzg = ug.trailing_zeros();
+                if tzg >= uf.trailing_zeros() {
+                    let t = tzg - uf.trailing_zeros();
+                    if (uf << UNum::cast_from(t)) == ug {
+                        t0 = Num::cast_from(t);
+                        n_targets = 1u32;
+                    }
+                }
             } else {
                 is_shift_inline = true;
             }
@@ -290,13 +303,42 @@ impl GpuBinaryOp for OpBitShr {
     fn gpu_solve_out0(is_backward: bool, fixed: Num, goal0: Num) -> SolvedTargets {
         let zero = Num::from_int(0);
         let mut cls = u32::cast_from(comptime!(CLS_TARGETS));
-        let mut is_shift_inline = false;
+        let mut n_targets = 0u32;
+        let mut t0 = zero;
         if !is_backward {
             if arith_shr(fixed, comptime!(NUM_BITS - 1)) == goal0 {
                 cls = comptime!(CLS_BUCKET_SCAN);
-            } else {
-                is_shift_inline = true;
+            } else if fixed > zero && goal0 > zero {
+                // Match (if any) is the unique
+                // t = bl(fixed)-bl(goal0); one shift verifies.
+                let tf = UNum::cast_from(fixed).leading_zeros();
+                let tg = UNum::cast_from(goal0).leading_zeros();
+                if tg >= tf {
+                    let t = tg - tf;
+                    if arith_shr(fixed, t) == goal0 {
+                        t0 = Num::cast_from(t);
+                        n_targets = 1u32;
+                    }
+                }
+            } else if fixed < zero && goal0 < zero {
+                // goal0 != -1 here (arith_shr31 == -1 took BUCKET_SCAN
+                // above). Match iff ceil(a/2^t) == b for magnitudes
+                // a=-fixed, b=-goal0 >= 2; then t = bl(a-1)-bl(b-1).
+                let a1 = (UNum::from_int(0) - UNum::cast_from(fixed)) - UNum::from_int(1);
+                let b1 = (UNum::from_int(0) - UNum::cast_from(goal0)) - UNum::from_int(1);
+                let ta = a1.leading_zeros();
+                let tb = b1.leading_zeros();
+                if tb >= ta {
+                    let t = tb - ta;
+                    if arith_shr(fixed, t) == goal0 {
+                        t0 = Num::cast_from(t);
+                        n_targets = 1u32;
+                    }
+                }
             }
+            // Remaining cases (fixed == 0 with goal0 != 0 past the
+            // bucket check, or sign mismatch): no t matches, so
+            // n_targets stays 0: no matching shift.
         } else {
             let mut neg_f = false;
             if comptime!(IS_SIGNED) {
@@ -308,9 +350,9 @@ impl GpuBinaryOp for OpBitShr {
         }
         SolvedTargets {
             cls,
-            is_shift_inline,
-            n_targets: 0u32,
-            t0: zero,
+            is_shift_inline: false,
+            n_targets,
+            t0,
             t1: zero,
             t2: zero,
             t3: zero,

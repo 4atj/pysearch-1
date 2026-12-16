@@ -39,7 +39,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             inner_global_id_base: u32,
             inner_bkt_out0: &[Num],
             inner_bkt_ranges: &[u64],
-            inner_out0_hash: &[u32],
+            inner_out0_hash: &[u64],
             inner_num_buckets: usize,
             inner_out0_hash_mask: u32,
             goal: &[Num],
@@ -542,7 +542,7 @@ pub fn k_bin_leaf_fast(
     inner_global_id_base: u32,
     inner_bkt_out0: &[Num],
     inner_bkt_ranges: &[u64],
-    inner_out0_hash: &[u32],
+    inner_out0_hash: &[u64],
     inner_num_buckets: usize,
     inner_out0_hash_mask: u32,
     target_len: u32,
@@ -556,8 +556,9 @@ pub fn k_bin_leaf_fast(
     let swap_oi = (flags & comptime!(FLAG_SWAP_OI)) != 0u32;
     let do_unary_leaf2 = (flags & comptime!(FLAG_DO_UNARY_LEAF2)) != 0u32;
     let goal_is_binary = (flags & comptime!(FLAG_GOAL_IS_BINARY)) != 0u32;
+    let both_dirs = (flags & comptime!(FLAG_BOTH_DIRS)) != 0u32;
     let goal0 = goal[0usize];
-    let n_dirs = if is_root { 1u32 } else { 2u32 };
+    let n_dirs = if is_root && !both_dirs { 1u32 } else { 2u32 };
 
     let mut outer_idx = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -565,12 +566,16 @@ pub fn k_bin_leaf_fast(
     while outer_idx < outer_count {
         let outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
         let outer_meta = outer_meta_buf[outer_idx];
-        let outer_vc = outer_vc_buf[outer_idx];
+        let outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);
         let outer_id = load_src_id(is_root, outer_global_id_base, outer_idx);
         let outer_prec = meta_prec(outer_meta);
 
         for dir in 0u32..n_dirs {
-            let is_bwd = if is_root { swap_oi } else { dir == 1u32 };
+            let is_bwd = if both_dirs || !is_root {
+                dir == 1u32
+            } else {
+                swap_oi
+            };
             dispatch_leaf_fast(
                 op_mask,
                 is_root,
@@ -674,6 +679,7 @@ pub fn k_bin_leaf_bucket_scan(
 ) {
     let is_root = (flags & comptime!(FLAG_IS_ROOT)) != 0u32;
     let swap_oi = (flags & comptime!(FLAG_SWAP_OI)) != 0u32;
+    let both_dirs = (flags & comptime!(FLAG_BOTH_DIRS)) != 0u32;
     let goal0 = goal[0usize];
 
     let tid = UNIT_POS_X as usize;
@@ -704,16 +710,16 @@ pub fn k_bin_leaf_bucket_scan(
         if outer_idx < outer_count {
             outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
             outer_meta = outer_meta_buf[outer_idx];
-            outer_vc = outer_vc_buf[outer_idx];
+            outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);
             outer_id = load_src_id(is_root, outer_global_id_base, outer_idx);
             let outer_prec = meta_prec(outer_meta);
 
             for dir in 0u32..2u32 {
                 let is_bwd = dir == 1u32;
                 let need_dir = if is_bwd {
-                    !is_root || swap_oi
+                    both_dirs || !is_root || swap_oi
                 } else {
-                    !is_root || !swap_oi
+                    both_dirs || !is_root || !swap_oi
                 };
                 if need_dir {
                     let act = dispatch_bucket_scan_active(
@@ -809,9 +815,9 @@ pub fn k_bin_leaf_bucket_scan(
                 for dir in 0u32..2u32 {
                     let is_bwd = dir == 1u32;
                     let run_dir = if is_bwd {
-                        (!is_root || swap_oi) && block_bwd != 0u32
+                        (both_dirs || !is_root || swap_oi) && block_bwd != 0u32
                     } else {
-                        (!is_root || !swap_oi) && block_fwd != 0u32
+                        (both_dirs || !is_root || !swap_oi) && block_fwd != 0u32
                     };
                     if run_dir {
                         let act = if is_bwd { active_bwd } else { active_fwd };
@@ -890,6 +896,7 @@ pub fn k_bin_leaf_flat(
 ) {
     let is_root = (flags & comptime!(FLAG_IS_ROOT)) != 0u32;
     let swap_oi = (flags & comptime!(FLAG_SWAP_OI)) != 0u32;
+    let both_dirs = (flags & comptime!(FLAG_BOTH_DIRS)) != 0u32;
     let goal0 = goal[0usize];
 
     let j_start = (CUBE_POS_Y as usize) * items_per_block_y;
@@ -905,7 +912,7 @@ pub fn k_bin_leaf_flat(
     while outer_idx < outer_count {
         let outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
         let outer_meta = outer_meta_buf[outer_idx];
-        let outer_vc = outer_vc_buf[outer_idx];
+        let outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);
         let outer_id = load_src_id(is_root, outer_global_id_base, outer_idx);
         let outer_prec = meta_prec(outer_meta);
         let outer_lit = meta_is_literal(outer_meta);
@@ -915,9 +922,9 @@ pub fn k_bin_leaf_flat(
         for dir in 0u32..2u32 {
             let is_bwd = dir == 1u32;
             let need_dir = if is_bwd {
-                !is_root || swap_oi
+                both_dirs || !is_root || swap_oi
             } else {
-                !is_root || !swap_oi
+                both_dirs || !is_root || !swap_oi
             };
             if need_dir {
                 let act = dispatch_flat_leaf_active(
@@ -948,7 +955,7 @@ pub fn k_bin_leaf_flat(
             for j in j_start..j_end {
                 let inner_meta = inner_meta_buf[j];
                 if !(outer_lit && meta_is_literal(inner_meta)) {
-                    let inner_vc = inner_vc_buf[j];
+                    let inner_vc = gpu_load_vc(inner_meta, inner_vc_buf, j);
                     let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
                     if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
                         let inner_out0 = cache_out_dims[inner_base + j];
@@ -1069,8 +1076,8 @@ pub fn k_bin_preleaf_unary(
         let r_meta = r_meta_buf[j];
 
         if !(meta_is_literal(l_meta) && meta_is_literal(r_meta)) {
-            let l_vc = l_vc_buf[i];
-            let r_vc = r_vc_buf[j];
+            let l_vc = gpu_load_vc(l_meta, l_vc_buf, i);
+            let r_vc = gpu_load_vc(r_meta, r_vc_buf, j);
             let vc_res = gpu_add_var_counts(l_vc, r_vc, target_len);
             if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
                 let l_out0 = load_src_out0(is_root, cache_out_dims, l_dims, l_base, i);
@@ -1151,7 +1158,11 @@ pub fn k_bin_nonleaf_count(
         let r_meta = r_meta_buf[j];
 
         if !(meta_is_literal(l_meta) && meta_is_literal(r_meta)) {
-            let vc_res = gpu_add_var_counts(l_vc_buf[i], r_vc_buf[j], target_len);
+            let vc_res = gpu_add_var_counts(
+                gpu_load_vc(l_meta, l_vc_buf, i),
+                gpu_load_vc(r_meta, r_vc_buf, j),
+                target_len,
+            );
             if vc_res.ok {
                 let l_id = load_src_id(is_root, l_global_id_base, i);
                 let r_id = r_global_id_base + u32::cast_from(j);
@@ -1429,8 +1440,8 @@ pub fn k_bin_nonleaf_emit(
         let r_meta = r_meta_buf[j];
 
         if !(meta_is_literal(l_meta) && meta_is_literal(r_meta)) {
-            let l_vc = l_vc_buf[i];
-            let r_vc = r_vc_buf[j];
+            let l_vc = gpu_load_vc(l_meta, l_vc_buf, i);
+            let r_vc = gpu_load_vc(r_meta, r_vc_buf, j);
             let vc_res = gpu_add_var_counts(l_vc, r_vc, target_len);
             if vc_res.ok {
                 let req_vars = gpu_uses_required_vars(vc_res.vc);

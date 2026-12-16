@@ -33,8 +33,9 @@ In `src/main.rs` you can change the `#[path = "params.rs"]` attribute to manage 
 
 ### GPU Tuning
 
-Optional GPU memory environment variables:
-- `PYSEARCH_VRAM_BUDGET_MB`: Total VRAM budget in MiB for GPU buffers (cache, hash tables, traces, and DFS frontier buffers), capped at the device's reported memory. Defaults to 90% of device memory.
+Optional GPU environment variables:
+- `PYSEARCH_VRAM_BUDGET_MB`: Total VRAM budget in MiB for GPU buffers (cache, hash tables, traces, and frontier buffers), capped at the device's reported memory. Defaults to 90% of device memory.
+- `PYSEARCH_GPU_DEDUPE`: Set to `0`/`false`/`off`/`no` to disable on-device within-frontier deduplication (default: enabled).
 
 ```sh
 PYSEARCH_VRAM_BUDGET_MB=4096 cargo run --release --features cuda
@@ -113,4 +114,4 @@ for n in map(ord,input()):x+=n%5-3;y+=1-n//2%3;print(x,y)
 - [`src/operator/`](src/operator/README.md) — Python operator traits, precedence, keyword rules, and algebraic solvers
 - [`src/search/`](src/search/README.md) — CPU cached & DFS search (single-expr and `out0`-bucketed)
 - [`src/gpu/`](src/gpu/README.md) — CubeCL GPU host orchestration, VRAM cache, and launch logic
-- [`src/gpu/kernels/`](src/gpu/kernels/README.md) — CubeCL GPU# pysearch
+- [`src/gpu/kernels/`](src/gpu/kernels/README.md) — CubeCL GPU kernels and comptime operator dispatchers

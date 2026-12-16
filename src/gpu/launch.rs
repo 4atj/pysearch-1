@@ -37,6 +37,7 @@ impl GpuSearchContext {
         target_len: usize,
         op_len: usize,
         do_unary_leaf2: bool,
+        both_dirs: bool,
     ) {
         let inner = self.cache_levels[inner_lvl].as_ref().unwrap();
         if outer_count == 0 || inner.count == 0 {
@@ -55,8 +56,14 @@ impl GpuSearchContext {
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
         if GPU_BUCKETING && leaf_mask != 0 {
-            let flags =
-                pack_kernel_flags(is_root, swap_oi, do_unary_leaf2, false, self.goal_is_binary);
+            let flags = pack_kernel_flags(
+                is_root,
+                swap_oi,
+                do_unary_leaf2,
+                false,
+                self.goal_is_binary,
+                both_dirs,
+            );
             unsafe {
                 k_bin_leaf_fast::launch_unchecked(
                     &self.client,
@@ -85,7 +92,7 @@ impl GpuSearchContext {
                     inner.global_id_base,
                     Self::buf::<Num>(&inner.bkt_out0),
                     Self::buf::<u64>(&inner.bkt_ranges),
-                    Self::buf::<u32>(&inner.out0_hash),
+                    Self::buf::<u64>(&inner.out0_hash),
                     inner.num_buckets,
                     inner.out0_hash_mask,
                     target_len as u32,
@@ -105,7 +112,7 @@ impl GpuSearchContext {
         let gx = (outer_count as u64)
             .div_ceil(BLOCK_SIZE as u64)
             .clamp(1, MAX_GRID_X as u64) as u32;
-        let scan_flags = pack_kernel_flags(is_root, swap_oi, false, false, false);
+        let scan_flags = pack_kernel_flags(is_root, swap_oi, false, false, false, both_dirs);
 
         if GPU_BUCKETING {
             let n_bkts = inner.num_scan_buckets;
@@ -247,7 +254,7 @@ impl GpuSearchContext {
         let addr =
             self.addr_type_for(&[&self.all_cache_out_dims, &l_dims, &self.d_frontier_traces]);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
-        let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary);
+        let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary, false);
 
         let (mut l_pos, mut r_pos) = (0usize, 0usize);
         while l_pos < left_count {
@@ -357,7 +364,9 @@ impl GpuSearchContext {
                     batch_r,
                     target_len,
                 );
-                self.frontiers[target_len].as_mut().unwrap().h_upper += worst_out;
+                let fl = self.frontiers[target_len].as_mut().unwrap();
+                fl.h_upper += worst_out;
+                fl.exact = false;
                 r_pos += batch_r;
                 if r_pos >= r_count {
                     r_pos = 0;
@@ -367,7 +376,11 @@ impl GpuSearchContext {
             }
 
             if h_upper >= threshold as u64 || free_slots < max_fanout * MIN_ASYNC_PAIRS {
-                self.sync_frontier_count(target_len)?;
+                // Exact (post-sync/reset, no emits since): h_count is
+                // already the device count, skip the readback.
+                if !self.frontiers[target_len].as_ref().unwrap().exact {
+                    self.sync_frontier_count(target_len)?;
+                }
                 let real_count = self.frontiers[target_len].as_ref().unwrap().h_count;
                 if real_count >= threshold {
                     self.flush_frontier_level(target_len)?;
@@ -401,7 +414,9 @@ impl GpuSearchContext {
                     batch_r,
                     target_len,
                 );
-                self.frontiers[target_len].as_mut().unwrap().h_upper += worst_out;
+                let fl = self.frontiers[target_len].as_mut().unwrap();
+                fl.h_upper += worst_out;
+                fl.exact = false;
             } else {
                 loop {
                     let total_pairs = batch_l as u64 * batch_r as u64;
@@ -432,7 +447,9 @@ impl GpuSearchContext {
                             batch_r,
                             target_len,
                         );
-                        self.frontiers[target_len].as_mut().unwrap().h_upper += cand_count as u64;
+                        let fl = self.frontiers[target_len].as_mut().unwrap();
+                        fl.h_upper += cand_count as u64;
+                        fl.exact = false;
                         let scale = (free_slots as f64 / cand_count as f64) * BATCH_SCALE_FIT;
                         cap_pairs =
                             ((total_pairs as f64 * scale) as u64).clamp(1, MAX_PAIRS_PER_BATCH);
@@ -474,7 +491,7 @@ impl GpuSearchContext {
         let (_, l_meta, l_vc, _, _, l_gbase) = self.src_args(is_root, left_lvl_or_len);
         let right = self.cache_levels[right_lvl].as_ref().unwrap();
         let addr = self.addr_type_for(&[&l_meta, &l_vc, &right.meta, &right.var_counts]);
-        let flags = pack_kernel_flags(is_root, false, false, false, false);
+        let flags = pack_kernel_flags(is_root, false, false, false, false, false);
 
         unsafe {
             k_bin_nonleaf_count::launch_unchecked(
@@ -527,7 +544,7 @@ impl GpuSearchContext {
         ]);
         let cube_count = Self::grid_1d(batch_l as u64 * batch_r as u64);
         let cube_dim = CubeDim::new_1d(BLOCK_SIZE as u32);
-        let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false);
+        let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false, false);
 
         let mut rem = op_mask;
         while rem != 0 {
@@ -599,7 +616,8 @@ impl GpuSearchContext {
             }
             let addr =
                 self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
-            let flags = pack_kernel_flags(is_root, false, two_step, false, self.goal_is_binary);
+            let flags =
+                pack_kernel_flags(is_root, false, two_step, false, self.goal_is_binary, false);
             unsafe {
                 k_unary_leaf::launch_unchecked(
                     &self.client,
@@ -664,7 +682,7 @@ impl GpuSearchContext {
         if target_len + 1 == MAX_LENGTH {
             let addr =
                 self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
-            let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary);
+            let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary, false);
             unsafe {
                 k_parens_unary_leaf::launch_unchecked(
                     &self.client,
@@ -731,7 +749,7 @@ impl GpuSearchContext {
             return Ok(());
         }
         let prune_by_hash = target_len + 3 <= MAX_LENGTH;
-        let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false);
+        let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false, false);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
         let mut pos = 0usize;
@@ -825,9 +843,244 @@ impl GpuSearchContext {
                     );
                 }
             }
-            self.frontiers[target_len].as_mut().unwrap().h_upper += batch as u64 * fanout;
+            let fl = self.frontiers[target_len].as_mut().unwrap();
+            fl.h_upper += batch as u64 * fanout;
+            fl.exact = false;
             pos += batch;
         }
         Ok(())
+    }
+
+    // Grow-only lazy allocation of the dedupe scratch. Returns false (and
+    // permanently disables dedupe on allocation failure) when the scratch
+    // cannot be obtained; callers then keep the exact baseline contents.
+    fn ensure_dedupe_scratch(&mut self, count: usize) -> bool {
+        // Table sized for the whole count via `dedupe_table_len_for`
+        // (capped, see ops.rs); each slice uses its own effective
+        // length (see dedupe_frontier_level).
+        let need_table = dedupe_table_len_for(count);
+        if self.dedupe_table_len < need_table {
+            self.d_dedupe_table = self.dummy_num.clone();
+            self.dedupe_table_len = 0;
+            let _ = self.client.memory_cleanup();
+            let client = self.client.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.empty(need_table * std::mem::size_of::<u32>())
+            }));
+            match res {
+                Ok(h) => {
+                    self.d_dedupe_table = h;
+                    self.dedupe_table_len = need_table;
+                }
+                Err(_) => {
+                    self.dedupe_enabled = false;
+                    return false;
+                }
+            }
+        }
+        if self.dedupe_keep_len < count {
+            self.d_dedupe_keep = self.dummy_num.clone();
+            self.dedupe_keep_len = 0;
+            let _ = self.client.memory_cleanup();
+            let client = self.client.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.empty(count * std::mem::size_of::<u32>())
+            }));
+            match res {
+                Ok(h) => {
+                    self.d_dedupe_keep = h;
+                    self.dedupe_keep_len = count;
+                }
+                Err(_) => {
+                    self.dedupe_enabled = false;
+                    return false;
+                }
+            }
+        }
+        let need_chunk_dims = (DEDUPE_CHUNK_ITEMS * GOAL_LEN * std::mem::size_of::<Num>()) as u64;
+        if self.d_dedupe_chunk_dims.size() < need_chunk_dims {
+            let client = self.client.clone();
+            let chunk = DEDUPE_CHUNK_ITEMS;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (
+                    client.empty(chunk * GOAL_LEN * std::mem::size_of::<Num>()),
+                    client.empty(chunk * std::mem::size_of::<u32>()),
+                    client.empty(chunk * std::mem::size_of::<u64>()),
+                    client.empty(chunk * TRACE_WORDS * std::mem::size_of::<u32>()),
+                )
+            }));
+            match res {
+                Ok((dims, meta, vc, traces)) => {
+                    self.d_dedupe_chunk_dims = dims;
+                    self.d_dedupe_chunk_meta = meta;
+                    self.d_dedupe_chunk_vc = vc;
+                    self.d_dedupe_chunk_traces = traces;
+                }
+                Err(_) => {
+                    self.dedupe_enabled = false;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Device-side within-frontier dedupe at flush entry. Marks exact
+    // semantic duplicates (output dims + masked meta + var_counts) in a
+    // device hash table, then compacts the survivors in place, chunk by
+    // chunk through fixed scratch, with one counter readback per chunk.
+    // Returns the new frontier count. No-op when disabled, below
+    // DEDUPE_MIN_COUNT items, or above DEDUPE_MAX_LVL.
+    pub(super) fn dedupe_frontier_level(
+        &mut self,
+        lvl: usize,
+        count: usize,
+    ) -> Result<usize, String> {
+        if !self.dedupe_enabled || count < DEDUPE_MIN_COUNT || lvl > DEDUPE_MAX_LVL {
+            return Ok(count);
+        }
+        if !self.ensure_dedupe_scratch(count) {
+            return Ok(count);
+        }
+        let (cap, trace_base, dims_h, meta_h, vc_h, d_count_h) = {
+            let fl = self.frontiers[lvl].as_ref().unwrap();
+            (
+                fl.cap,
+                fl.trace_base,
+                fl.out_dims.clone(),
+                fl.meta.clone(),
+                fl.var_counts.clone(),
+                fl.d_count.clone(),
+            )
+        };
+        let traces_h = self.d_frontier_traces.clone();
+        let addr = self.addr_type_for(&[&dims_h, &traces_h]);
+        let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
+
+        // Per slice: fill the table, mark duplicates, then compact its
+        // chunks. `cumulative` (survivors so far) is <= the next chunk's
+        // start, so each store range [cumulative, cumulative+survivors)
+        // never touches unread source, across slices as well.
+        let mut cumulative = 0usize;
+        let mut slice_start = 0usize;
+        while slice_start < count {
+            let slice_len = (count - slice_start).min(DEDUPE_SLICE_ITEMS);
+            let slice_end = slice_start + slice_len;
+            // Effective length for this slice alone; the grow-only buffer
+            // may be larger, but stale slots beyond it are never probed
+            // (mask) and the fill re-zeros exactly the probed range.
+            let table_len = dedupe_table_len_for(slice_len).min(self.dedupe_table_len);
+            let table_mask = (table_len - 1) as u32;
+
+            unsafe {
+                k_fill_u32::launch_unchecked(
+                    &self.client,
+                    Self::grid_1d(table_len as u64),
+                    dim,
+                    AddressType::U32,
+                    Self::buf::<u32>(&self.d_dedupe_table),
+                    0u32,
+                    table_len,
+                );
+                k_dedupe_mark::launch_unchecked(
+                    &self.client,
+                    Self::grid_1d(slice_len as u64),
+                    dim,
+                    addr,
+                    slice_start,
+                    slice_len,
+                    cap,
+                    table_mask,
+                    table_len,
+                    Self::buf::<Num>(&dims_h),
+                    Self::buf::<u32>(&meta_h),
+                    Self::buf::<u64>(&vc_h),
+                    Self::buf::<u32>(&self.d_dedupe_table),
+                    Self::buf::<u32>(&self.d_dedupe_keep),
+                );
+            }
+
+            let mut start = slice_start;
+            while start < slice_end {
+                let chunk_len = (slice_end - start).min(DEDUPE_CHUNK_ITEMS);
+                unsafe {
+                    k_fill_u32::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(1),
+                        dim,
+                        AddressType::U32,
+                        Self::buf::<u32>(&self.d_dedupe_out),
+                        0u32,
+                        1usize,
+                    );
+                    k_dedupe_chunk_copy::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(chunk_len as u64),
+                        dim,
+                        addr,
+                        start,
+                        chunk_len,
+                        cap,
+                        trace_base,
+                        Self::buf::<Num>(&dims_h),
+                        Self::buf::<u32>(&meta_h),
+                        Self::buf::<u64>(&vc_h),
+                        Self::buf::<u32>(&traces_h),
+                        Self::buf::<u32>(&self.d_dedupe_keep),
+                        Self::buf::<Num>(&self.d_dedupe_chunk_dims),
+                        Self::buf::<u32>(&self.d_dedupe_chunk_meta),
+                        Self::buf::<u64>(&self.d_dedupe_chunk_vc),
+                        Self::buf::<u32>(&self.d_dedupe_chunk_traces),
+                        Self::buf::<u32>(&self.d_dedupe_out),
+                    );
+                }
+                let survivors = self.read_u32(&self.d_dedupe_out)? as usize;
+                unsafe {
+                    // Grid by survivors: the store loop is grid-stride
+                    // over local < survivors (grid_1d clamps to >= 1
+                    // block when survivors == 0 and the body never runs).
+                    k_dedupe_chunk_store::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(survivors as u64),
+                        dim,
+                        addr,
+                        cumulative,
+                        survivors,
+                        cap,
+                        trace_base,
+                        Self::buf::<Num>(&self.d_dedupe_chunk_dims),
+                        Self::buf::<u32>(&self.d_dedupe_chunk_meta),
+                        Self::buf::<u64>(&self.d_dedupe_chunk_vc),
+                        Self::buf::<u32>(&self.d_dedupe_chunk_traces),
+                        Self::buf::<u32>(&dims_h),
+                        Self::buf::<u32>(&meta_h),
+                        Self::buf::<u64>(&vc_h),
+                        Self::buf::<u32>(&traces_h),
+                    );
+                }
+                cumulative += survivors;
+                start += chunk_len;
+            }
+            slice_start = slice_end;
+        }
+
+        // Subsequent appends (mid-emission flush) start right after the
+        // survivors; the flush-end reset zeroes the counter as usual.
+        unsafe {
+            k_fill_u32::launch_unchecked(
+                &self.client,
+                Self::grid_1d(1),
+                dim,
+                AddressType::U32,
+                Self::buf::<u32>(&d_count_h),
+                cumulative as u32,
+                1usize,
+            );
+        }
+        let fl = self.frontiers[lvl].as_mut().unwrap();
+        fl.h_count = cumulative;
+        fl.h_upper = cumulative as u64;
+        fl.exact = true;
+        Ok(cumulative)
     }
 }

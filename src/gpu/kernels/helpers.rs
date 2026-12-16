@@ -53,23 +53,38 @@ pub(super) fn load_outer_dim(
 #[cube]
 pub(super) fn lookup_out0_bucket(
     bkt_out0: &[Num],
-    out0_hash: &[u32],
+    out0_hash: &[u64],
     num_buckets: usize,
     out0_hash_mask: u32,
     target: Num,
 ) -> i32 {
+    // Packed-u64 slots: one 8B load per probe. For 32-bit Num the
+    // fingerprint is all bits of out0, so an fp hit is exact and the
+    // dependent `bkt_out0[b_idx]` verify load is skipped; wider Num
+    // truncates the fp, so that path keeps the verify load. Load
+    // <= 1/8 guarantees an empty (u64::MAX) slot ends the probe.
     let mut found = i32::from_int(-1);
     if num_buckets != 0usize {
-        let h = gpu_hash_u64(u64::cast_from(UNum::cast_from(target)));
-        let mut pos = u32::cast_from(h) & out0_hash_mask;
+        let fp = out0_fingerprint(target);
+        let mut pos = fmix32(fp) & out0_hash_mask;
         let mut done = false;
         while !done {
-            let b_idx = out0_hash[pos as usize];
-            if b_idx == comptime!(OUT0_HASH_EMPTY) {
+            let slot = out0_hash[pos as usize];
+            if slot == comptime!(OUT0_HASH_EMPTY) {
                 done = true;
-            } else if bkt_out0[b_idx as usize] == target {
-                found = i32::cast_from(b_idx);
-                done = true;
+            } else if u32::cast_from(slot) == fp {
+                if comptime!(NUM_BITS == 32) {
+                    found = i32::cast_from(u32::cast_from(slot >> 32u64));
+                    done = true;
+                } else {
+                    let b_idx = u32::cast_from(slot >> 32u64);
+                    if bkt_out0[b_idx as usize] == target {
+                        found = i32::cast_from(b_idx);
+                        done = true;
+                    } else {
+                        pos = (pos + 1u32) & out0_hash_mask;
+                    }
+                }
             } else {
                 pos = (pos + 1u32) & out0_hash_mask;
             }
@@ -86,32 +101,75 @@ pub(super) fn is_pruned_by_global_hash(
     bloom_word_mask: u32,
     global_hash: &[u64],
     global_hash_mask: u32,
-    _cache_out_dims: &[Num],
-    _cache_lvl_info: &[u64],
+    cache_out_dims: &[Num],
+    cache_lvl_info: &[u64],
 ) -> bool {
-    let hv = gpu_hash_vec128(out_vec);
-    let w_idx = (u32::cast_from(hv.lo) & bloom_word_mask) as usize;
-    let b1 = u32::cast_from(hv.lo >> comptime!(BLOOM_SHIFT_1)) & comptime!(BLOOM_BIT_MASK);
-    let b2 = u32::cast_from(hv.lo >> comptime!(BLOOM_SHIFT_2)) & comptime!(BLOOM_BIT_MASK);
+    // One cheap 64-bit hash drives both the Bloom pre-check and the table
+    // probe. A slot prunes only when its stored precedence dominates AND
+    // the candidate output fully equals that cached expr's output
+    // (verified against the cache SoA via the slot's flat cache index
+    // and cache_lvl_info base/stride), so pruning is exact — the same
+    // semantics as the CPU hashset prune in `save_bucket` — and hash
+    // collisions can waste a verify but never prune wrongly. The verify
+    // loop runs only on Bloom+hash hits, i.e. true cache duplicates.
+    let h = gpu_hash_vec64(out_vec);
+    let w_idx = (u32::cast_from(h) & bloom_word_mask) as usize;
+    let b1 = u32::cast_from(h >> comptime!(BLOOM_SHIFT_1)) & comptime!(BLOOM_BIT_MASK);
+    let b2 = u32::cast_from(h >> comptime!(BLOOM_SHIFT_2)) & comptime!(BLOOM_BIT_MASK);
     let bmask = (1u32 << b1) | (1u32 << b2);
     let mut pruned = false;
 
     if (hash_bloom[w_idx] & bmask) == bmask {
-        let mut pos = u32::cast_from(hv.lo) & global_hash_mask;
+        let mut pos = u32::cast_from(h) & global_hash_mask;
         let prec_u64 = u64::cast_from(prec);
-        let hi_masked = hv.hi & comptime!(HASH_HI_MASK);
         let mut done = false;
         while !done {
             let p = (pos as usize) * comptime!(HASH_SLOT_WORDS);
-            let hi_prec = global_hash[p + 1usize];
-            if hi_prec == comptime!(GLOBAL_HASH_EMPTY) {
+            let w0 = global_hash[p];
+            if w0 == comptime!(GLOBAL_HASH_EMPTY) {
                 done = true;
-            } else if global_hash[p] == hv.lo
-                && (hi_prec & comptime!(HASH_HI_MASK)) == hi_masked
-                && (hi_prec & comptime!(HASH_PREC_MASK)) >= prec_u64
-            {
-                pruned = true;
-                done = true;
+            } else if w0 == h {
+                let w1 = global_hash[p + 1usize];
+                if (w1 & comptime!(HASH_PREC_MASK)) >= prec_u64 {
+                    // Flat gid -> (level, idx-in-level): levels are
+                    // contiguous gid segments in ascending order (the
+                    // order rebuild_cache_out_dims lays out lvl_info),
+                    // so scan per-level counts until gid falls in range.
+                    // Runs only on hash hits.
+                    let gid = w1 >> comptime!(GH_GID_SHIFT);
+                    let mut acc = 0u64;
+                    let mut base = 0usize;
+                    let mut stride = 0usize;
+                    let mut idx = 0usize;
+                    let mut lvl = 1usize;
+                    let mut found = false;
+                    while !found && lvl < comptime!(MAX_GPU_LEVELS) {
+                        let cnt = cache_lvl_info[lvl * 2usize + 1usize];
+                        if gid < acc + cnt {
+                            base = u32::cast_from(cache_lvl_info[lvl * 2usize]) as usize;
+                            stride = u32::cast_from(cnt) as usize;
+                            idx = u32::cast_from(gid - acc) as usize;
+                            found = true;
+                        } else {
+                            acc += cnt;
+                            lvl += 1usize;
+                        }
+                    }
+                    let mut same = found;
+                    for d in 0usize..comptime!(GOAL_LEN) {
+                        if same && cache_out_dims[base + d * stride + idx] != out_vec[d] {
+                            same = false;
+                        }
+                    }
+                    if same {
+                        pruned = true;
+                        done = true;
+                    } else {
+                        pos = (pos + 1u32) & global_hash_mask;
+                    }
+                } else {
+                    pos = (pos + 1u32) & global_hash_mask;
+                }
             } else {
                 pos = (pos + 1u32) & global_hash_mask;
             }
@@ -539,7 +597,7 @@ pub(super) fn check_leaf_bucket(
                 gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
             };
             if can {
-                let inner_vc = inner_vc_buf[j];
+                let inner_vc = gpu_load_vc(inner_meta, inner_vc_buf, j);
                 let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
                 if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
                     let l_is_f = if is_backward { false } else { !is_root };
@@ -688,8 +746,11 @@ pub(super) fn emit_to_frontier(
                 ok_before,
                 ok_after,
                 u8::cast_from(target_len),
+                new_vc,
             );
-            dst_vc[slot] = new_vc;
+            if comptime!(!SINGLE_VAR) {
+                dst_vc[slot] = new_vc;
+            }
             let tp = (dst_trace_base + slot) * comptime!(TRACE_WORDS);
             frontier_traces[tp] = tr_left;
             frontier_traces[tp + 1usize] = tr_right;
