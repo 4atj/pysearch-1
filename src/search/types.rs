@@ -38,7 +38,11 @@ pub fn can_use_required_vars(var_count: VarCount, length: usize) -> bool {
         .zip(INPUTS.iter())
         .map(|(&c, i)| i.min_uses.saturating_sub(c))
         .sum();
-    length + missing_uses as usize * (1 + MIN_BINARY_OP_LEN) <= MAX_LENGTH
+    if BINARY_OPERATORS.is_empty() {
+        missing_uses == 0 && length <= MAX_LENGTH
+    } else {
+        length + (missing_uses as usize).saturating_mul(1 + MIN_BINARY_OP_LEN) <= MAX_LENGTH
+    }
 }
 
 pub fn is_leaf_expr(op_idx: OpIndex, length: usize) -> bool {

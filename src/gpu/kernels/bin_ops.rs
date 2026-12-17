@@ -188,7 +188,7 @@ pub(super) fn bucket_scan_eval_op(
     match_count: &[Atomic<u32>],
 ) {
     let mut skip_tile = false;
-    if comptime!(Matcher::EXACT_GOAL) {
+    if comptime!(Matcher::EXACT_GOAL && !HAS_ERR) {
         skip_tile = op_tile_can_skip(op_pos, is_bwd, outer_out0, goal0, b_min, b_max);
     }
     if !skip_tile {

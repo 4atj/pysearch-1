@@ -517,7 +517,16 @@ pub fn gpu_can_use_required_vars(vc: u64, length: u32) -> bool {
             }
         }
     }
-    length + missing * comptime!(1u32 + MIN_BINARY_OP_LEN as u32) <= comptime!(MAX_LENGTH as u32)
+    let mut ok = false;
+    if comptime!(BINARY_OPERATORS.is_empty()) {
+        ok = missing == 0u32 && length <= comptime!(MAX_LENGTH as u32);
+    } else {
+        ok = length
+            + missing
+                * comptime!(1u32.saturating_add(MIN_BINARY_OP_LEN.min(u32::MAX as usize) as u32))
+            <= comptime!(MAX_LENGTH as u32);
+    }
+    ok
 }
 
 #[cube]

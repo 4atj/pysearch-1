@@ -72,18 +72,28 @@ macro_rules! gen_gpu_bin_micro_dispatchers {
             let mut t1 = zero;
             let mut t2 = zero;
             let mut t3 = zero;
-            $(
-                if comptime!(op_pos == ($idx)) {
-                    let st = <$Op as GpuBinaryOp>::gpu_solve_out0(is_backward, fixed, goal0);
-                    cls = st.cls;
-                    is_shift_inline = st.is_shift_inline;
-                    n_targets = st.n_targets;
-                    t0 = st.t0;
-                    t1 = st.t1;
-                    t2 = st.t2;
-                    t3 = st.t3;
+            let mut use_op = true;
+            if comptime!(HAS_ERR) {
+                let err = comptime!(ERR_VAL);
+                if fixed == err || goal0 == err {
+                    cls = comptime!(CLS_BUCKET_SCAN);
+                    use_op = false;
                 }
-            )*
+            }
+            if use_op {
+                $(
+                    if comptime!(op_pos == ($idx)) {
+                        let st = <$Op as GpuBinaryOp>::gpu_solve_out0(is_backward, fixed, goal0);
+                        cls = st.cls;
+                        is_shift_inline = st.is_shift_inline;
+                        n_targets = st.n_targets;
+                        t0 = st.t0;
+                        t1 = st.t1;
+                        t2 = st.t2;
+                        t3 = st.t3;
+                    }
+                )*
+            }
             SolvedTargets {
                 cls,
                 is_shift_inline,

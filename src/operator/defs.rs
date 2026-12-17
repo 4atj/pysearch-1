@@ -764,8 +764,13 @@ impl BinaryOpSpec for OpMul {
         Some(l * r)
     }
     #[inline(always)]
+    #[allow(unused_comparisons)]
     fn apply_inverse(r: Num, goal: Num) -> Option<Num> {
-        if r != 0 && goal % r == 0 {
+        if r == 0 {
+            None
+        } else if Num::MIN < 0 && goal == Num::MIN && r == !0 {
+            Some(Num::MIN)
+        } else if goal % r == 0 {
             Some(goal / r)
         } else {
             None
@@ -935,7 +940,7 @@ impl BinaryOpSpec for OpDivFloor {
         if !is_backward && ERROR_VALUE.is_none() && goal0 > 0 && fixed > 0 {
             let ul = fixed.to_u64();
             let ug = goal0.to_u64();
-            let r_min = Num::from_u64(ul / (ug + 1) + 1);
+            let r_min = Num::from_u64(if ug == u64::MAX { 1 } else { ul / (ug + 1) + 1 });
             let r_max = Num::from_u64(ul / ug);
             let lo = buckets.partition_point(|b| b.0 < r_min);
             let hi = buckets.partition_point(|b| b.0 <= r_max);

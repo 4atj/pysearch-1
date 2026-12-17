@@ -47,15 +47,14 @@ pub fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut Ha
             }
             Entry::Vacant(e) => {
                 e.insert();
-                if hashset_cache.len() == hashset_cache.capacity() {
-                    cn.shrink_to_fit();
-                }
                 idx += 1;
             }
         }
     }
 
-    if Matcher::MAX_BUCKET_SIZE.is_some() {
+    let need_sort = Matcher::MAX_BUCKET_SIZE.is_some();
+    let need_shrink = cn.len() < cn.capacity();
+    if need_sort || need_shrink {
         for expr in &cn {
             let expr_key: NonNullExpr = expr.into();
             let expr_ptr = expr_key.as_ptr();
@@ -65,13 +64,15 @@ pub fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut Ha
                 }
             }
         }
-        cn.sort_by_key(|e| e.output[0]);
+        if need_sort {
+            cn.sort_by_key(|e| e.output[0]);
+        }
+        cn.shrink_to_fit();
         for expr in &cn {
             hashset_cache.insert(expr.into());
         }
     }
 
-    cn.shrink_to_fit();
     hashset_cache.shrink_to_fit();
 
     let mut out0_buckets = Vec::new();
@@ -151,7 +152,6 @@ pub fn find_expressions_multithread(
                         n,
                         bucket,
                         out0,
-                        false,
                     );
                     cn
                 }),
@@ -216,7 +216,10 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
     find_variables_and_literals(&mut cn, n);
 
     if Matcher::MAX_BUCKET_SIZE.is_some() {
-        let cache_indices = build_cache_indices(cache, Matcher::EXACT_GOAL && n + 1 >= MAX_LENGTH);
+        let cache_indices = build_cache_indices(
+            cache,
+            Matcher::EXACT_GOAL && (n > MAX_CACHE_LENGTH || n + 1 >= MAX_LENGTH),
+        );
         for k in 1..n.saturating_sub(MIN_BINARY_OP_LEN) {
             for (bucket, out0) in iter_buckets(&cache[k]) {
                 find_binary_expressions_bucketed::<false>(
@@ -242,7 +245,6 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
                     n,
                     bucket,
                     out0,
-                    false,
                 );
             }
         }
@@ -294,7 +296,13 @@ macro_rules! gen_inverse_search {
                                     .iter()
                                     .zip(er.var_count.iter())
                                     .zip(INPUTS.iter())
-                                    .all(|((&l, &r), i)| l + r >= i.min_uses && l + r <= i.max_uses)
+                                    .all(|((&l, &r), i)| {
+                                        let sum = (l as u16) + (r as u16);
+                                        sum >= i.min_uses as u16 && sum <= i.max_uses as u16
+                                    })
+                                && (ERROR_VALUE.is_none()
+                                    || vec_apply_bin::<$Op>(el.output.clone(), &er.output).as_ref()
+                                        == Some(goal_vec))
                             {
                                 println!("{el}{}{er}", OP_BINARY_INDEX_TABLE[$idx]);
                             }

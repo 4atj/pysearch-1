@@ -460,6 +460,34 @@ impl GpuSearchContext {
                         break;
                     }
 
+                    if batch_l == 1 && batch_r == 1 {
+                        if self.frontiers[target_len].as_ref().unwrap().h_upper > 0 {
+                            self.flush_frontier_level(target_len)?;
+                            free_slots = cap_u64;
+                            if cand_count as u64 <= free_slots {
+                                self.dispatch_bin_nonleaf_emit(
+                                    is_root,
+                                    op_mask,
+                                    prune_by_hash,
+                                    left_lvl_or_len,
+                                    l_pos,
+                                    batch_l,
+                                    right_lvl,
+                                    r_pos,
+                                    batch_r,
+                                    target_len,
+                                );
+                                let fl = self.frontiers[target_len].as_mut().unwrap();
+                                fl.h_upper += cand_count as u64;
+                                fl.exact = false;
+                                break;
+                            }
+                        }
+                        return Err(format!(
+                            "Frontier level {target_len} cap ({cap_u64}) is smaller than single-pair cand_count ({cand_count})"
+                        ));
+                    }
+
                     let ratio = (free_slots as f64 / cand_count as f64) * BATCH_SCALE_SHRINK;
                     cap_pairs = ((total_pairs as f64 * ratio) as u64).max(1);
                     if batch_l > 1 {
@@ -1061,7 +1089,7 @@ impl GpuSearchContext {
                         Self::buf::<u32>(&self.d_dedupe_chunk_meta),
                         Self::buf::<u64>(&self.d_dedupe_chunk_vc),
                         Self::buf::<u32>(&self.d_dedupe_chunk_traces),
-                        Self::buf::<u32>(&dims_h),
+                        Self::buf::<Num>(&dims_h),
                         Self::buf::<u32>(&meta_h),
                         Self::buf::<u64>(&vc_h),
                         Self::buf::<u32>(&traces_h),

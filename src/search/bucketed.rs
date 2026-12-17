@@ -194,7 +194,6 @@ fn save_bucket(
                 n + 2,
                 bucket,
                 out0,
-                true,
             );
         }
         bucket.clear();
@@ -760,7 +759,6 @@ pub fn find_parens_expressions_bucketed(
     n: usize,
     bucket: &[Expr],
     out0: Num,
-    same_op: bool,
 ) {
     if n < 4 || is_leaf_expr(OP_INDEX_PARENS, n) {
         return;
@@ -768,7 +766,7 @@ pub fn find_parens_expressions_bucketed(
 
     let mut new_bucket = Vec::with_capacity(bucket.len());
     for er in bucket {
-        if can_use_required_vars(er.var_count, n) && (same_op || er.op_idx < OP_INDEX_PARENS) {
+        if can_use_required_vars(er.var_count, n) && er.op_idx < OP_INDEX_PARENS {
             new_bucket.push(Expr::parens(er));
         }
     }

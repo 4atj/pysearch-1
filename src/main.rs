@@ -77,9 +77,13 @@ fn validate_input() {
         );
     }
 
+    let min_uses_sum = INPUTS.iter().map(|i| i.min_uses as usize).sum::<usize>();
     assert!(
-        INPUTS.iter().map(|i| i.min_uses as usize).sum::<usize>() * (1 + MIN_BINARY_OP_LEN)
-            <= MAX_LENGTH + 1,
+        if BINARY_OPERATORS.is_empty() {
+            min_uses_sum <= 1
+        } else {
+            min_uses_sum.saturating_mul(1 + MIN_BINARY_OP_LEN) <= MAX_LENGTH + 1
+        },
         "The minimum uses requirement will never be met"
     );
 

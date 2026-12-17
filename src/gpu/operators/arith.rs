@@ -354,7 +354,14 @@ impl GpuBinaryOp for OpDivFloor {
             if goal0 > zero && fixed > zero {
                 let ul = UNum::cast_from(fixed);
                 let ug = UNum::cast_from(goal0);
-                let r_min = Num::cast_from(ul / (ug + UNum::from_int(1)) + UNum::from_int(1));
+                let mut r_min = Num::from_int(1);
+                let mut denom_ovf = false;
+                if comptime!(!IS_SIGNED) {
+                    denom_ovf = ug == !UNum::from_int(0);
+                }
+                if !denom_ovf {
+                    r_min = Num::cast_from(ul / (ug + UNum::from_int(1)) + UNum::from_int(1));
+                }
                 let r_max = Num::cast_from(ul / ug);
                 skip = b_max < r_min || b_min > r_max;
             }
