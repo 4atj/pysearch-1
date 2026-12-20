@@ -309,37 +309,31 @@ pub(super) fn flat_leaf_eval_op(
     match_count: &[Atomic<u32>],
 ) {
     let op_idx = comptime!(OP_BINARY_INDEX_TABLE[op_pos].raw());
-    let can = if is_backward {
-        gpu_bin_can_apply(op_pos, inner_meta, inner_id, outer_meta, outer_id)
+    let l0 = if is_backward { inner_out0 } else { outer_out0 };
+    let rr0 = if is_backward { outer_out0 } else { inner_out0 };
+    let r0 = gpu_bin_apply_(op_pos, l0, rr0);
+    let l_is_f = if is_backward { false } else { !is_root };
+    let r_is_f = if is_backward { !is_root } else { false };
+    let lb = if is_backward { inner_base } else { outer_base };
+    let ls = if is_backward {
+        inner_count
     } else {
-        gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
+        outer_stride
     };
-    if can {
-        let l0 = if is_backward { inner_out0 } else { outer_out0 };
-        let rr0 = if is_backward { outer_out0 } else { inner_out0 };
-        let r0 = gpu_bin_apply_(op_pos, l0, rr0);
-        if r0.ok && gpu_dim0_matches(r0.val, goal, inputs) {
-            let l_is_f = if is_backward { false } else { !is_root };
-            let r_is_f = if is_backward { !is_root } else { false };
-            let lb = if is_backward { inner_base } else { outer_base };
-            let ls = if is_backward {
-                inner_count
-            } else {
-                outer_stride
-            };
-            let li = if is_backward { j } else { outer_idx };
-            let rb = if is_backward { outer_base } else { inner_base };
-            let rs = if is_backward {
-                outer_stride
-            } else {
-                inner_count
-            };
-            let ri = if is_backward { outer_idx } else { j };
-            let el_meta = if is_backward { inner_meta } else { outer_meta };
-            let er_meta = if is_backward { outer_meta } else { inner_meta };
-            let el_vc = if is_backward { inner_vc } else { outer_vc };
-            let er_vc = if is_backward { outer_vc } else { inner_vc };
-            let ok_tail = check_bin_tail_match(
+    let li = if is_backward { j } else { outer_idx };
+    let rb = if is_backward { outer_base } else { inner_base };
+    let rs = if is_backward {
+        outer_stride
+    } else {
+        inner_count
+    };
+    let ri = if is_backward { outer_idx } else { j };
+    // Reject on the dimension tile before structural applicability/final
+    // matcher state, matching the leaf-bucket fast path.
+    let mut dims_ok = false;
+    if comptime!(Matcher::MATCH_1BY1) {
+        if r0.ok {
+            dims_ok = bin_tail_dims_match_early(
                 op_pos,
                 false,
                 0usize,
@@ -356,12 +350,52 @@ pub(super) fn flat_leaf_eval_op(
                 r0.val,
                 goal,
                 inputs,
-                op_idx,
-                el_meta,
-                er_meta,
-                el_vc,
-                er_vc,
             );
+        }
+    } else {
+        dims_ok = r0.ok && gpu_dim0_matches(r0.val, goal, inputs);
+    };
+    if dims_ok {
+        let can = if is_backward {
+            gpu_bin_can_apply(op_pos, inner_meta, inner_id, outer_meta, outer_id)
+        } else {
+            gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
+        };
+        if can {
+            let el_meta = if is_backward { inner_meta } else { outer_meta };
+            let er_meta = if is_backward { outer_meta } else { inner_meta };
+            let el_vc = if is_backward { inner_vc } else { outer_vc };
+            let er_vc = if is_backward { outer_vc } else { inner_vc };
+            let mut ok_tail = false;
+            if comptime!(Matcher::MATCH_1BY1) {
+                ok_tail = bin_tail_final_match(
+                    false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
+                );
+            } else {
+                ok_tail = check_bin_tail_match(
+                    op_pos,
+                    false,
+                    0usize,
+                    l_is_f,
+                    r_is_f,
+                    cache_out_dims,
+                    outer_dims,
+                    lb,
+                    ls,
+                    li,
+                    rb,
+                    rs,
+                    ri,
+                    r0.val,
+                    goal,
+                    inputs,
+                    op_idx,
+                    el_meta,
+                    er_meta,
+                    el_vc,
+                    er_vc,
+                );
+            }
             if ok_tail {
                 if is_root {
                     let rl = if is_backward { inner_id } else { outer_id };
@@ -445,20 +479,17 @@ pub(super) fn preleaf_unary_op_dir(
         let rr0 = if is_bwd { l_out0 } else { r0 };
         let res0 = gpu_bin_apply_(op_pos, l0, rr0);
         if res0.ok {
-            if gpu_dim0_matches(res0.val, goal, inputs) {
-                let l_is_f = if is_bwd { false } else { !is_root };
-                let r_is_f = if is_bwd { !is_root } else { false };
-                let lb = if is_bwd { r_base } else { l_base };
-                let ls = if is_bwd { r_count } else { l_stride };
-                let li = if is_bwd { j } else { i };
-                let rb = if is_bwd { l_base } else { r_base };
-                let rs = if is_bwd { l_stride } else { r_count };
-                let ri = if is_bwd { i } else { j };
-                let el_meta = if is_bwd { r_meta } else { l_meta };
-                let er_meta = if is_bwd { l_meta } else { r_meta };
-                let el_vc = if is_bwd { r_vc } else { l_vc };
-                let er_vc = if is_bwd { l_vc } else { r_vc };
-                let ok = check_bin_tail_match(
+            let l_is_f = if is_bwd { false } else { !is_root };
+            let r_is_f = if is_bwd { !is_root } else { false };
+            let lb = if is_bwd { r_base } else { l_base };
+            let ls = if is_bwd { r_count } else { l_stride };
+            let li = if is_bwd { j } else { i };
+            let rb = if is_bwd { l_base } else { r_base };
+            let rs = if is_bwd { l_stride } else { r_count };
+            let ri = if is_bwd { i } else { j };
+            let mut dims_ok = false;
+            if comptime!(Matcher::MATCH_1BY1) {
+                dims_ok = bin_tail_dims_match_early(
                     op_pos,
                     false,
                     0usize,
@@ -475,12 +506,45 @@ pub(super) fn preleaf_unary_op_dir(
                     res0.val,
                     goal,
                     inputs,
-                    op_idx,
-                    el_meta,
-                    er_meta,
-                    el_vc,
-                    er_vc,
                 );
+            } else {
+                dims_ok = gpu_dim0_matches(res0.val, goal, inputs);
+            }
+            if dims_ok {
+                let el_meta = if is_bwd { r_meta } else { l_meta };
+                let er_meta = if is_bwd { l_meta } else { r_meta };
+                let el_vc = if is_bwd { r_vc } else { l_vc };
+                let er_vc = if is_bwd { l_vc } else { r_vc };
+                let mut ok = false;
+                if comptime!(Matcher::MATCH_1BY1) {
+                    ok = bin_tail_final_match(
+                        false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
+                    );
+                } else {
+                    ok = check_bin_tail_match(
+                        op_pos,
+                        false,
+                        0usize,
+                        l_is_f,
+                        r_is_f,
+                        cache_out_dims,
+                        l_dims,
+                        lb,
+                        ls,
+                        li,
+                        rb,
+                        rs,
+                        ri,
+                        res0.val,
+                        goal,
+                        inputs,
+                        op_idx,
+                        el_meta,
+                        er_meta,
+                        el_vc,
+                        er_vc,
+                    );
+                }
                 if ok {
                     if is_root {
                         let rl = if is_bwd { r_id } else { l_id };

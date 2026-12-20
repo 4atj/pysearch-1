@@ -32,7 +32,7 @@ fn eval_unary_mode(
 }
 
 #[cube]
-fn check_unary_or_parens_leaf_match(
+pub(super) fn check_unary_or_parens_leaf_match(
     is_root: bool,
     #[comptime] mode: usize,
     #[comptime] op1_pos: usize,
@@ -373,16 +373,17 @@ fn preleaf_unary_tail_check(
     let op_idx = comptime!(OP_BINARY_INDEX_TABLE[op_pos].raw());
     let u_op_idx = comptime!(OP_UNARY_INDEX_TABLE[uop_pos].raw());
     let u0 = gpu_unary_apply_(uop_pos, res0_val);
-    if gpu_dim0_matches(u0, goal, inputs) {
-        let l_is_f = if is_bwd { false } else { !is_root };
-        let r_is_f = if is_bwd { !is_root } else { false };
-        let lb = if is_bwd { r_base } else { l_base };
-        let ls = if is_bwd { r_count } else { l_stride };
-        let li = if is_bwd { j } else { i };
-        let rb = if is_bwd { l_base } else { r_base };
-        let rs = if is_bwd { l_stride } else { r_count };
-        let ri = if is_bwd { i } else { j };
-        let ok = check_bin_tail_match(
+    let l_is_f = if is_bwd { false } else { !is_root };
+    let r_is_f = if is_bwd { !is_root } else { false };
+    let lb = if is_bwd { r_base } else { l_base };
+    let ls = if is_bwd { r_count } else { l_stride };
+    let li = if is_bwd { j } else { i };
+    let rb = if is_bwd { l_base } else { r_base };
+    let rs = if is_bwd { l_stride } else { r_count };
+    let ri = if is_bwd { i } else { j };
+    let mut dims_ok = false;
+    if comptime!(Matcher::MATCH_1BY1) {
+        dims_ok = bin_tail_dims_match_early(
             op_pos,
             true,
             uop_pos,
@@ -399,12 +400,39 @@ fn preleaf_unary_tail_check(
             u0,
             goal,
             inputs,
-            u_op_idx,
-            0u32,
-            bin_meta,
-            0u64,
-            bin_vc,
         );
+    } else {
+        dims_ok = gpu_dim0_matches(u0, goal, inputs);
+    };
+    if dims_ok {
+        let mut ok = false;
+        if comptime!(Matcher::MATCH_1BY1) {
+            ok = bin_tail_final_match(true, u_op_idx, 0u32, bin_meta, 0u64, bin_vc, goal, inputs);
+        } else {
+            ok = check_bin_tail_match(
+                op_pos,
+                true,
+                uop_pos,
+                l_is_f,
+                r_is_f,
+                cache_out_dims,
+                l_dims,
+                lb,
+                ls,
+                li,
+                rb,
+                rs,
+                ri,
+                u0,
+                goal,
+                inputs,
+                u_op_idx,
+                0u32,
+                bin_meta,
+                0u64,
+                bin_vc,
+            );
+        }
         if ok {
             if is_root {
                 let rl = if is_bwd { r_id } else { l_id };
@@ -581,7 +609,7 @@ fn unary_emit_op(
 }
 
 #[cube]
-fn parens_unary_leaf_op(
+pub(super) fn parens_unary_leaf_op(
     is_root: bool,
     #[comptime] p_op: u8,
     #[comptime] uop_pos: usize,
@@ -916,7 +944,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_parens_unary_leaf(
+        pub(super) fn dispatch_parens_unary_leaf(
             #[comptime] unary_leaf_mask: u64,
             is_root: bool,
             #[comptime] p_op: u8,

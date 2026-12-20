@@ -14,7 +14,7 @@ use crate::params::{Matcher, Num};
 macro_rules! gen_gpu_bin_kernel_dispatchers {
     ($([$idx:expr => $_Op:ty]),* $(,)?) => {
         #[cube]
-        fn dispatch_leaf_fast(
+        pub(super) fn dispatch_leaf_fast(
             #[comptime] op_mask: u64,
             is_root: bool,
             is_bwd: bool,
@@ -223,7 +223,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_flat_leaf_active(
+        pub(super) fn dispatch_flat_leaf_active(
             #[comptime] op_mask: u64,
             is_root: bool,
             is_bwd: bool,
@@ -282,7 +282,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_flat_leaf_eval(
+        pub(super) fn dispatch_flat_leaf_eval(
             #[comptime] op_mask: u64,
             is_root: bool,
             is_bwd: bool,
@@ -349,7 +349,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_preleaf_unary_bin(
+        pub(super) fn dispatch_preleaf_unary_bin(
             #[comptime] op_mask: u64,
             is_root: bool,
             is_bwd: bool,
@@ -443,7 +443,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_nonleaf_mask(
+        pub(super) fn dispatch_nonleaf_mask(
             #[comptime] op_mask: u64,
             is_bwd: bool,
             l_meta: u32,
@@ -469,7 +469,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
         }
 
         #[cube]
-        fn dispatch_nonleaf_eval_one(
+        pub(super) fn dispatch_nonleaf_eval_one(
             #[comptime] op_mask: u64,
             is_root: bool,
             is_bwd: bool,

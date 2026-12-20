@@ -393,6 +393,82 @@ fn bin_tail_dim_val(
     BinResult { ok: res.ok, val }
 }
 
+// Scalar early dimension rejection: evaluates dim0 and then walks
+// dims 1..GOAL_LEN, short-circuiting immediately on the first failing
+// dimension. Used by MATCH_1BY1 callers that can reject a candidate before
+// loading its metadata/var-count fields or final matcher state. Kept as a
+// scalar loop: compile-time tile unrolling bloated the hot leaf kernels.
+#[cube]
+pub(super) fn bin_tail_dims_match_early(
+    #[comptime] op_pos: usize,
+    #[comptime] has_unary: bool,
+    #[comptime] uop_pos: usize,
+    l_is_frontier: bool,
+    r_is_frontier: bool,
+    cache_out_dims: &[Num],
+    frontier_dims: &[Num],
+    l_base: usize,
+    l_stride: usize,
+    l_idx: usize,
+    r_base: usize,
+    r_stride: usize,
+    r_idx: usize,
+    r0_val: Num,
+    goal: &[Num],
+    inputs: &[Num],
+) -> bool {
+    let mut m = GpuMatcher::new();
+    let mut ok = m.match_one(0usize, r0_val, goal, inputs);
+    let mut d = 1usize;
+    while ok && d < comptime!(GOAL_LEN) {
+        let r = bin_tail_dim_val(
+            op_pos,
+            has_unary,
+            uop_pos,
+            l_is_frontier,
+            r_is_frontier,
+            cache_out_dims,
+            frontier_dims,
+            l_base,
+            l_stride,
+            l_idx,
+            r_base,
+            r_stride,
+            r_idx,
+            d,
+        );
+        if !r.ok || !m.match_one(d, r.val, goal, inputs) {
+            ok = false;
+        }
+        d += 1usize;
+    }
+    ok
+}
+
+#[cube]
+pub(super) fn bin_tail_final_match(
+    #[comptime] has_unary: bool,
+    final_op_idx: u8,
+    el_meta: u32,
+    er_meta: u32,
+    el_vc: u64,
+    er_vc: u64,
+    goal: &[Num],
+    inputs: &[Num],
+) -> bool {
+    let mut m = GpuMatcher::new();
+    m.match_final(
+        comptime!(!has_unary),
+        final_op_idx,
+        el_meta,
+        er_meta,
+        el_vc,
+        er_vc,
+        goal,
+        inputs,
+    )
+}
+
 #[cube]
 pub(super) fn check_bin_tail_match(
     #[comptime] op_pos: usize,
@@ -592,95 +668,128 @@ pub(super) fn check_leaf_bucket(
     let op_idx = comptime!(OP_BINARY_INDEX_TABLE[op_pos].raw());
     let outer_lit = meta_is_literal(outer_meta);
     let end = (b_start + b_len) as usize;
+    let l_is_f = if is_backward { false } else { !is_root };
+    let r_is_f = if is_backward { !is_root } else { false };
+    let lb = if is_backward { inner_base } else { outer_base };
+    let ls = if is_backward {
+        inner_count
+    } else {
+        outer_stride
+    };
+    let rb = if is_backward { outer_base } else { inner_base };
+    let rs = if is_backward {
+        outer_stride
+    } else {
+        inner_count
+    };
     for j in (b_start as usize)..end {
-        let inner_meta = inner_meta_buf[j];
-        if !(outer_lit && meta_is_literal(inner_meta)) {
-            let inner_id = inner_global_id_base + u32::cast_from(j);
-            let can = if is_backward {
-                gpu_bin_can_apply(op_pos, inner_meta, inner_id, outer_meta, outer_id)
-            } else {
-                gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
-            };
-            if can {
-                let inner_vc = gpu_load_vc(inner_meta, inner_vc_buf, j);
-                let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
-                if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
-                    let l_is_f = if is_backward { false } else { !is_root };
-                    let r_is_f = if is_backward { !is_root } else { false };
-                    let lb = if is_backward { inner_base } else { outer_base };
-                    let ls = if is_backward {
-                        inner_count
-                    } else {
-                        outer_stride
-                    };
-                    let li = if is_backward { j } else { outer_idx };
-                    let rb = if is_backward { outer_base } else { inner_base };
-                    let rs = if is_backward {
-                        outer_stride
-                    } else {
-                        inner_count
-                    };
-                    let ri = if is_backward { outer_idx } else { j };
-                    let el_meta = if is_backward { inner_meta } else { outer_meta };
-                    let er_meta = if is_backward { outer_meta } else { inner_meta };
-                    let el_vc = if is_backward { inner_vc } else { outer_vc };
-                    let er_vc = if is_backward { outer_vc } else { inner_vc };
-                    let ok_tail = check_bin_tail_match(
-                        op_pos,
-                        false,
-                        0usize,
-                        l_is_f,
-                        r_is_f,
-                        cache_out_dims,
-                        outer_dims,
-                        lb,
-                        ls,
-                        li,
-                        rb,
-                        rs,
-                        ri,
-                        r0_val,
-                        goal,
-                        inputs,
-                        op_idx,
-                        el_meta,
-                        er_meta,
-                        el_vc,
-                        er_vc,
-                    );
-                    if ok_tail {
-                        if is_root {
-                            let rl = if is_backward { inner_id } else { outer_id };
-                            let rr = if is_backward { outer_id } else { inner_id };
-                            record_root_match(
-                                comptime!(KIND_ROOT_BIN),
-                                op_idx,
-                                rl,
-                                rr,
-                                false,
-                                0u8,
-                                matches,
-                                match_count,
+        let li = if is_backward { j } else { outer_idx };
+        let ri = if is_backward { outer_idx } else { j };
+        // Cheap arithmetic rejection comes before any metadata/var-count work:
+        // most same-out0 candidates fail a tail dimension, so avoid loading
+        // inner meta/vc and checking structural applicability for them.
+        let mut dims_ok = true;
+        if comptime!(Matcher::MATCH_1BY1) {
+            dims_ok = bin_tail_dims_match_early(
+                op_pos,
+                false,
+                0usize,
+                l_is_f,
+                r_is_f,
+                cache_out_dims,
+                outer_dims,
+                lb,
+                ls,
+                li,
+                rb,
+                rs,
+                ri,
+                r0_val,
+                goal,
+                inputs,
+            );
+        }
+        if dims_ok {
+            let inner_meta = inner_meta_buf[j];
+            if !(outer_lit && meta_is_literal(inner_meta)) {
+                let inner_id = inner_global_id_base + u32::cast_from(j);
+                let can = if is_backward {
+                    gpu_bin_can_apply(op_pos, inner_meta, inner_id, outer_meta, outer_id)
+                } else {
+                    gpu_bin_can_apply(op_pos, outer_meta, outer_id, inner_meta, inner_id)
+                };
+                if can {
+                    let inner_vc = gpu_load_vc(inner_meta, inner_vc_buf, j);
+                    let vc_res = gpu_add_var_counts(outer_vc, inner_vc, target_len);
+                    if vc_res.ok && gpu_uses_required_vars(vc_res.vc) {
+                        let el_meta = if is_backward { inner_meta } else { outer_meta };
+                        let er_meta = if is_backward { outer_meta } else { inner_meta };
+                        let el_vc = if is_backward { inner_vc } else { outer_vc };
+                        let er_vc = if is_backward { outer_vc } else { inner_vc };
+                        let mut ok_tail = false;
+                        if comptime!(Matcher::MATCH_1BY1) {
+                            ok_tail = bin_tail_final_match(
+                                false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
                             );
                         } else {
-                            let step_kind = if is_backward {
-                                comptime!(KIND_STEP_BIN_L)
-                            } else {
-                                comptime!(KIND_STEP_BIN_R)
-                            };
-                            record_frontier_match(
-                                outer_len,
-                                u32::cast_from(outer_idx),
-                                step_kind,
-                                op_idx,
-                                inner_id,
+                            ok_tail = check_bin_tail_match(
+                                op_pos,
                                 false,
-                                0u8,
-                                frontier_traces,
-                                trace_bases,
-                                matches,
-                                match_count,
+                                0usize,
+                                l_is_f,
+                                r_is_f,
+                                cache_out_dims,
+                                outer_dims,
+                                lb,
+                                ls,
+                                li,
+                                rb,
+                                rs,
+                                ri,
+                                r0_val,
+                                goal,
+                                inputs,
+                                op_idx,
+                                el_meta,
+                                er_meta,
+                                el_vc,
+                                er_vc,
                             );
+                        }
+                        if ok_tail {
+                            if is_root {
+                                let rl = if is_backward { inner_id } else { outer_id };
+                                let rr = if is_backward { outer_id } else { inner_id };
+                                record_root_match(
+                                    comptime!(KIND_ROOT_BIN),
+                                    op_idx,
+                                    rl,
+                                    rr,
+                                    false,
+                                    0u8,
+                                    matches,
+                                    match_count,
+                                );
+                            } else {
+                                let step_kind = if is_backward {
+                                    comptime!(KIND_STEP_BIN_L)
+                                } else {
+                                    comptime!(KIND_STEP_BIN_R)
+                                };
+                                record_frontier_match(
+                                    outer_len,
+                                    u32::cast_from(outer_idx),
+                                    step_kind,
+                                    op_idx,
+                                    inner_id,
+                                    false,
+                                    0u8,
+                                    frontier_traces,
+                                    trace_bases,
+                                    matches,
+                                    match_count,
+                                );
+                            }
                         }
                     }
                 }
