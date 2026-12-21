@@ -27,21 +27,20 @@ Invalid inputs and thresholds fail fast in `validate_input` (`src/main.rs`).
 - **`MAX_LENGTH` / `MAX_CACHE_LENGTH`**:
   - Lengths `1..=MAX_CACHE_LENGTH` are cached in memory and deduplicated by output vector (keeping highest precedence).
   - Lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` are searched without caching full expression trees.
-  - Defaults: `MAX_LENGTH = 14`, `MAX_CACHE_LENGTH = 9`. Recommended: `MAX_CACHE_LENGTH = MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU.
-- **`FRONTIER_DEDUPE_MAX_LVL`**: Highest GPU frontier level deduplicated at flush entry (default `MAX_LENGTH - 3`; `0` or `PYSEARCH_GPU_DEDUPE=0` disables).
-- **`GLOBAL_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash on CPU and GPU (default `MAX_LENGTH - 2` for CPU builds, `MAX_LENGTH - 3` when GPU support is compiled; `0` disables).
-- **`MIN_FUSED_LVL`**: Lowest GPU level handled by the fused tail (default `MAX_LENGTH - 2`; enabled values are `MAX_LENGTH - 2` or `MAX_LENGTH - 3`, and it must exceed `FRONTIER_DEDUPE_MAX_LVL`; set above `MAX_LENGTH - 2` to disable).
-- **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism (set above `MAX_LENGTH` to disable).
-- **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL` (`0` disables the numeric range).
-- **`MatcherConfig`**: Namespace for shared CPU/GPU matcher settings: `EXACT_GOAL` (exact-goal matching; `false` disables exact-goal pruning/hashing), `MATCH_1BY1` (element-by-element leaf checks; `false` calls `match_all` directly), `MAX_BUCKET_SIZE` (`output[0]` bucket size; `None` disables bucketing), and `MAX_CONFLICT_LENGTH` (highest length using `output_has_conflict` pruning; `0` disables; default `MAX_LENGTH - 4` with GPU support, `MAX_LENGTH - 2` on CPU).
+  - Defaults: `MAX_LENGTH = 14`, `MAX_CACHE_LENGTH = 7` (`MAX_LENGTH - 7`, recommended for GPU). Recommended for CPU: `MAX_LENGTH - 5`.
+- **`FRONTIER_DEDUPE_MAX_LVL`**: Highest GPU frontier level deduplicated at flush entry (default `MAX_LENGTH - 4`). Raise to dedupe more levels or lower to save dedupe time.
+- **`GLOBAL_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash on CPU and GPU (default `MAX_LENGTH - 2` for CPU builds, `MAX_LENGTH - 3` when GPU support is compiled). Raise to prune more or lower if hash lookups cost more than they save.
+- **`MIN_FUSED_LVL`**: Lowest GPU level handled by the fused tail (default `MAX_LENGTH - 1` skips fusion; use `MAX_LENGTH - 2` to fuse the final frame or `MAX_LENGTH - 3` to fuse both final frames, requiring lower `FRONTIER_DEDUPE_MAX_LVL`).
+- **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism (default `MAX_CACHE_LENGTH + 1`; lower to parallelize earlier, raise if overhead dominates, or set above `MAX_LENGTH` to stay single-threaded).
+- **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL`; larger ranges provide bigger constants at the cost of more literal candidates.
+- **`MatcherConfig`**: Namespace for shared CPU/GPU matcher settings: `EXACT_GOAL` (exact-goal matching; `false` disables exact-goal pruning/hashing), `MATCH_1BY1` (element-by-element leaf checks; `false` calls `match_all` directly), `MAX_BUCKET_SIZE` (`output[0]` bucket size; `None` disables bucketing), and `MAX_CONFLICT_LENGTH` (highest length using `output_has_conflict` pruning; default `MAX_LENGTH - 4` with GPU support, `MAX_LENGTH - 2` on CPU; raise to prune more or lower if conflict checks cost more).
 - **`Matcher` / `GpuMatcher`**: Custom output matching API. CPU `Match::new()` uses global `GOAL` / `INPUTS` directly. GPU `GpuMatcher::new()` receives `goal` and the 2D CubeCL `Tensor<Num>` inputs (shape `[INPUTS.len(), GOAL.len()]`, row-major) on each `match_one`, `match_all`, and `match_final` call; `output_has_conflict` receives `goal`. `GpuMatcher::match_all` is an associated function that creates a fresh matcher and runs `match_final` internally. Override these methods as needed.
 - **`ERROR_VALUE` / `ENABLE_INVERSE_SEARCH`**: Optional sentinel value for domain/division errors and invertible-operator search up to `2 * MAX_CACHE_LENGTH + 1`.
 
 ### GPU Tuning
 
-Optional GPU environment variables:
+Optional GPU environment variable:
 - `PYSEARCH_VRAM_BUDGET_MB`: Total VRAM budget in MiB for GPU buffers (cache, hash tables, traces, and frontier buffers), capped at the device's reported memory. Defaults to 90% of device memory.
-- `PYSEARCH_GPU_DEDUPE`: Set to `0`/`false`/`off`/`no` to disable on-device within-frontier deduplication (default: enabled).
 
 ```sh
 PYSEARCH_VRAM_BUDGET_MB=4096 cargo run --release --features cuda

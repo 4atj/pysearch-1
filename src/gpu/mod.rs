@@ -147,6 +147,7 @@ pub struct GpuSearchContext {
     d_match_count: Handle,
     d_cand_count: Handle,
     // Dedupe scratch: mark table, per-item key slots, chunk buffers, and counter.
+    // `dedupe_enabled` is cleared if scratch allocation fails.
     dedupe_enabled: bool,
     d_dedupe_table: Handle,
     dedupe_table_len: usize,
@@ -628,17 +629,6 @@ impl GpuSearchContext {
             }
         }
 
-        // Kill switch for flush dedupe (debugging): on by default;
-        // `PYSEARCH_GPU_DEDUPE=0` (also false/off/no) disables it.
-        let dedupe_enabled = std::env::var("PYSEARCH_GPU_DEDUPE")
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            })
-            .unwrap_or(true);
-
         let d_goal = client.create_from_slice(Num::as_bytes(GOAL));
         let d_inputs = client.create_from_slice(Num::as_bytes(inputs_buffer()));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
@@ -672,7 +662,7 @@ impl GpuSearchContext {
             d_matches: client.empty(MAX_GPU_MATCHES * MATCH_STRIDE * std::mem::size_of::<u32>()),
             d_match_count: client.create_from_slice(u32::as_bytes(&[0u32])),
             d_cand_count: client.create_from_slice(u32::as_bytes(&[0u32])),
-            dedupe_enabled,
+            dedupe_enabled: true,
             d_dedupe_table: dummy_num.clone(),
             dedupe_table_len: 0,
             d_dedupe_slots: dummy_num.clone(),
