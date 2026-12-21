@@ -17,7 +17,7 @@ use crate::{
     },
     params::{
         Matcher, Num, BINARY_OPERATORS, BINARY_OP_META, ERROR_VALUE, GOAL, INPUTS,
-        MAX_CACHE_LENGTH, MAX_LENGTH, UNARY_OPERATORS, UNARY_OP_META,
+        MAX_CACHE_LENGTH, MAX_LENGTH, MIN_FUSED_LVL, UNARY_OPERATORS, UNARY_OP_META,
     },
     search::{Cache, HashSetCache},
 };
@@ -61,6 +61,11 @@ pub fn check_gpu_supported() -> Result<(), String> {
     if MAX_LENGTH > 31 {
         return Err(format!("MAX_LENGTH ({MAX_LENGTH}) exceeds 31"));
     }
+    if MAX_CACHE_LENGTH == 0 || MAX_CACHE_LENGTH >= MAX_LENGTH {
+        return Err(format!(
+            "MAX_CACHE_LENGTH ({MAX_CACHE_LENGTH}) must be in 1..MAX_LENGTH ({MAX_LENGTH})"
+        ));
+    }
     if MAX_LENGTH - MAX_CACHE_LENGTH > MAX_GPU_STEPS {
         return Err(format!(
             "MAX_LENGTH - MAX_CACHE_LENGTH ({}) exceeds MAX_GPU_STEPS ({MAX_GPU_STEPS})",
@@ -71,6 +76,34 @@ pub fn check_gpu_supported() -> Result<(), String> {
         return Err(format!(
             "GLOBAL_HASH_DEDUPE_MAX_LVL ({GLOBAL_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
         ));
+    }
+    if MIN_FUSED_LVL <= FRONTIER_DEDUPE_MAX_LVL {
+        return Err(format!(
+            "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be greater than FRONTIER_DEDUPE_MAX_LVL ({FRONTIER_DEDUPE_MAX_LVL})"
+        ));
+    }
+    if MIN_FUSED_LVL > MAX_LENGTH {
+        return Err(format!(
+            "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+        ));
+    }
+    if MIN_FUSED_LVL <= MAX_LENGTH.saturating_sub(2) {
+        if MAX_LENGTH < 4 {
+            return Err(format!(
+                "Fused tail requires MAX_LENGTH >= 4 (got {MAX_LENGTH}); raise MIN_FUSED_LVL above MAX_LENGTH - 2 to disable it"
+            ));
+        }
+        if MIN_FUSED_LVL < MAX_LENGTH - 3 {
+            return Err(format!(
+                "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at least MAX_LENGTH - 3 ({}) when the fused tail is enabled",
+                MAX_LENGTH - 3
+            ));
+        }
+        if MAX_CACHE_LENGTH < 2 {
+            return Err(format!(
+                "Fused tail requires MAX_CACHE_LENGTH >= 2 (got {MAX_CACHE_LENGTH})"
+            ));
+        }
     }
     if BINARY_OPERATORS.len() > MAX_GPU_BIN_OPS {
         return Err(format!(
@@ -141,6 +174,7 @@ pub struct GpuSearchContext {
     frontiers: Vec<Option<FrontierLevelGpu>>,
     d_frontier_traces: Handle,
     d_trace_bases: Handle,
+    d_local_trace_bases: Handle,
 
     d_hash_bloom: Handle,
     bloom_word_mask: u32,
@@ -212,6 +246,7 @@ impl GpuSearchContext {
             + self.all_cache_out_dims.size()
             + self.d_cache_lvl_info.size()
             + self.d_trace_bases.size()
+            + self.d_local_trace_bases.size()
             + self.d_hash_bloom.size()
             + self.d_global_hash.size()
             + self.d_matches.size()
@@ -657,6 +692,10 @@ impl GpuSearchContext {
         let d_inputs = client.create_from_slice(Num::as_bytes(&flat_inputs));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
         let trace_bases = vec![0u32; MAX_GPU_LEVELS];
+        let mut local_trace_bases = vec![0u32; MAX_GPU_LEVELS];
+        for lvl in (MAX_CACHE_LENGTH + 1)..MAX_LENGTH {
+            local_trace_bases[lvl] = (lvl - (MAX_CACHE_LENGTH + 1)) as u32;
+        }
 
         let mut ctx = Self {
             client: client.clone(),
@@ -674,6 +713,7 @@ impl GpuSearchContext {
             frontiers: (0..MAX_GPU_LEVELS).map(|_| None).collect(),
             d_frontier_traces: client.empty(TRACE_WORDS * std::mem::size_of::<u32>()),
             d_trace_bases: client.create_from_slice(u32::as_bytes(&trace_bases)),
+            d_local_trace_bases: client.create_from_slice(u32::as_bytes(&local_trace_bases)),
             d_hash_bloom: dummy_num.clone(),
             bloom_word_mask: 0,
             d_global_hash: dummy_num.clone(),
@@ -704,9 +744,12 @@ impl GpuSearchContext {
 
         let first_lvl = MAX_CACHE_LENGTH + 1;
         let end_lvl = MAX_LENGTH.saturating_sub(1);
-        if end_lvl > first_lvl {
+        // Keep resident frontier slots through end_lvl - 1: root unary and
+        // parens results at fused levels still use them before flushing, while
+        // fused binary/unary/parens emissions from lower levels bypass them.
+        let n_lvls = end_lvl.saturating_sub(first_lvl);
+        if n_lvls > 0 {
             let static_reserved = ctx.reserved_vram_bytes();
-            let n_lvls = end_lvl - first_lvl;
             let first_upper = ctx.first_lvl_max_items(first_lvl);
             // Cache growth rate for the frontier distribution:
             // geometric mean of successive host-cache level count ratios,
@@ -853,6 +896,15 @@ impl GpuSearchContext {
                 && (UNARY_OPERATORS.is_empty() || OP_INDEX_PARENS.prec() < UnaryOp::PREC))
     }
 
+    fn is_fused_target_len(len: usize) -> bool {
+        if MAX_LENGTH < 4 {
+            return false;
+        }
+        let first = MAX_LENGTH - 3;
+        let last = MAX_LENGTH - 2;
+        (MIN_FUSED_LVL <= first && len == first) || (MIN_FUSED_LVL <= last && len == last)
+    }
+
     pub(super) fn flush_frontier_level(&mut self, cur_len: usize) -> Result<(), String> {
         if cur_len + 1 >= MAX_LENGTH {
             return Ok(());
@@ -914,16 +966,32 @@ impl GpuSearchContext {
                     }
                 }
                 if next_len < MAX_LENGTH && self.has_any_ops(op_len, next_len, false) {
-                    self.emit_bin_nonleaf_batched(false, cur_len, count, r_len, next_len, op_len)?;
+                    if Self::is_fused_target_len(next_len) {
+                        self.fused_bin_nonroot_batched(cur_len, count, r_len, next_len, op_len);
+                    } else {
+                        self.emit_bin_nonleaf_batched(
+                            false, cur_len, count, r_len, next_len, op_len,
+                        )?;
+                    }
                 }
             }
         }
 
         if cur_len + 1 <= MAX_LENGTH && !did_unary {
-            self.emit_unary_batched(false, cur_len, count, cur_len + 1)?;
+            let target_len = cur_len + 1;
+            if Self::is_fused_target_len(target_len) {
+                self.fused_unary(cur_len, count, target_len);
+            } else {
+                self.emit_unary_batched(false, cur_len, count, target_len)?;
+            }
         }
         if cur_len + 2 <= MAX_LENGTH && !Self::is_leaf_parens(cur_len + 2) {
-            self.emit_parens_batched(false, cur_len, count, cur_len + 2)?;
+            let target_len = cur_len + 2;
+            if Self::is_fused_target_len(target_len) {
+                self.fused_parens(cur_len, count, target_len);
+            } else {
+                self.emit_parens_batched(false, cur_len, count, target_len)?;
+            }
         }
 
         // Flush downstream levels before resetting `cur_len` so no downstream
@@ -1000,7 +1068,11 @@ impl GpuSearchContext {
                     }
                 }
                 if n < MAX_LENGTH && self.has_any_ops(op_len, n, false) {
-                    self.emit_bin_nonleaf_batched(true, k, k_count, r_len, n, op_len)?;
+                    if Self::is_fused_target_len(n) {
+                        self.fused_bin_root(k, r_len, n, op_len);
+                    } else {
+                        self.emit_bin_nonleaf_batched(true, k, k_count, r_len, n, op_len)?;
+                    }
                 }
             }
         }
@@ -1184,6 +1256,7 @@ impl Drop for GpuSearchContext {
         self.d_dedupe_chunk_meta = self.dummy_num.clone();
         self.d_dedupe_chunk_vc = self.dummy_num.clone();
         self.d_dedupe_chunk_traces = self.dummy_num.clone();
+        self.d_local_trace_bases = self.dummy_num.clone();
         let _ = self.client.memory_cleanup();
     }
 }

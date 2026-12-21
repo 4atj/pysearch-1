@@ -134,6 +134,14 @@ pub const MAX_CACHE_LENGTH: usize = 9;
 pub const FRONTIER_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
 /// Highest target length pruned against the global cached-output hash (0 disables).
 pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
+/// Lowest GPU level handled by the fused tail. The fused tail only covers
+/// the last two levels (`MAX_LENGTH - 3` and `MAX_LENGTH - 2`); values above
+/// `MAX_LENGTH - 2` disable it. Disabled by default below `MAX_LENGTH = 4`.
+pub const MIN_FUSED_LVL: usize = if MAX_LENGTH >= 4 {
+    MAX_LENGTH - 2
+} else {
+    MAX_LENGTH
+};
 pub const MIN_MULTITHREAD_LENGTH: usize = MAX_CACHE_LENGTH + 1;
 pub const LITERALS: &[Num] = &[];
 /// If not 0, include all numbers in 1..=MAX_LITERAL in addition to LITERALS.

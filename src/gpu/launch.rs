@@ -306,6 +306,382 @@ impl GpuSearchContext {
         }
     }
 
+    pub(super) fn fused_bin_nonroot_batched(
+        &self,
+        parent_level: usize,
+        parent_count: usize,
+        r_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) {
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        let right = self.cache_levels[r_lvl].as_ref().unwrap();
+        if parent_count == 0 || right.count == 0 || op_mask == 0 {
+            return;
+        }
+        let c1 = self.cache_levels[1].as_ref().unwrap();
+        let c2 = self.cache_levels[2].as_ref().unwrap();
+        let (s_dims, s_meta, s_vc, s_base, s_stride, _) = self.src_args(false, parent_level);
+        let addr = self.addr_type_for(&[
+            &self.all_cache_out_dims,
+            &s_dims,
+            &self.d_frontier_traces,
+            &self.d_global_hash,
+        ]);
+        let flags = pack_kernel_flags(
+            false,
+            false,
+            false,
+            target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL,
+            self.goal_is_binary,
+            false,
+        );
+        let preleaf_fast = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, false);
+        let preleaf_bscan = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, true);
+        let preleaf_nonleaf = self.op_mask(1, MAX_LENGTH.saturating_sub(1), false, false);
+        let max_op1_fast = self.op_mask(1, MAX_LENGTH, true, false);
+        let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
+        let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
+        let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
+        unsafe {
+            k_fused_bin_nonroot::launch_unchecked(
+                &self.client,
+                Self::grid_1d(parent_count as u64),
+                CubeDim::new_1d(BLOCK_SIZE as u32),
+                addr,
+                op_mask,
+                preleaf_fast,
+                preleaf_bscan,
+                preleaf_nonleaf,
+                max_op1_fast,
+                max_op1_bscan,
+                max_op2_fast,
+                max_op2_bscan,
+                self.unary_all_mask,
+                self.unary_leaf_mask,
+                flags,
+                Self::buf::<Num>(&self.all_cache_out_dims),
+                Self::buf::<u64>(&self.d_cache_lvl_info),
+                Self::buf::<u32>(&self.d_hash_bloom),
+                self.bloom_word_mask,
+                Self::buf::<u64>(&self.d_global_hash),
+                self.global_hash_mask,
+                Self::buf::<Num>(&s_dims),
+                Self::buf::<u32>(&s_meta),
+                Self::buf::<u64>(&s_vc),
+                parent_level as u32,
+                s_base,
+                s_stride,
+                parent_count,
+                Self::buf::<u32>(&right.meta),
+                Self::buf::<u64>(&right.var_counts),
+                right.global_id_base,
+                right.out_dims_base,
+                right.count,
+                target_len as u32,
+                c1.out_dims_base,
+                c1.count,
+                Self::buf::<u32>(&c1.meta),
+                Self::buf::<u64>(&c1.var_counts),
+                c1.global_id_base,
+                Self::buf::<Num>(&c1.bkt_out0),
+                Self::buf::<u64>(&c1.bkt_ranges),
+                Self::buf::<u64>(&c1.out0_hash),
+                c1.num_buckets,
+                c1.out0_hash_mask,
+                c2.out_dims_base,
+                c2.count,
+                Self::buf::<u32>(&c2.meta),
+                Self::buf::<u64>(&c2.var_counts),
+                c2.global_id_base,
+                Self::buf::<Num>(&c2.bkt_out0),
+                Self::buf::<u64>(&c2.bkt_ranges),
+                Self::buf::<u64>(&c2.out0_hash),
+                c2.num_buckets,
+                c2.out0_hash_mask,
+                Self::buf::<Num>(&self.d_goal),
+                Self::buf::<Num>(&self.d_inputs),
+                Self::buf::<u32>(&self.d_frontier_traces),
+                Self::buf::<u32>(&self.d_trace_bases),
+                Self::buf::<u32>(&self.d_local_trace_bases),
+                Self::buf::<u32>(&self.d_matches),
+                Self::buf::<u32>(&self.d_match_count),
+            );
+        }
+    }
+
+    pub(super) fn fused_bin_root(
+        &self,
+        l_lvl: usize,
+        r_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) {
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        let left = self.cache_levels[l_lvl].as_ref().unwrap();
+        let right = self.cache_levels[r_lvl].as_ref().unwrap();
+        if left.count == 0 || right.count == 0 || op_mask == 0 {
+            return;
+        }
+        let c1 = self.cache_levels[1].as_ref().unwrap();
+        let c2 = self.cache_levels[2].as_ref().unwrap();
+        let addr = self.addr_type_for(&[&self.all_cache_out_dims, &self.d_global_hash]);
+        let flags = pack_kernel_flags(
+            true,
+            false,
+            false,
+            target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL,
+            self.goal_is_binary,
+            false,
+        );
+        let preleaf_fast = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, false);
+        let preleaf_bscan = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, true);
+        let preleaf_nonleaf = self.op_mask(1, MAX_LENGTH.saturating_sub(1), false, false);
+        let max_op1_fast = self.op_mask(1, MAX_LENGTH, true, false);
+        let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
+        let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
+        let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
+        unsafe {
+            k_fused_bin_root::launch_unchecked(
+                &self.client,
+                Self::grid_1d(left.count as u64 * right.count as u64),
+                CubeDim::new_1d(BLOCK_SIZE as u32),
+                addr,
+                op_mask,
+                preleaf_fast,
+                preleaf_bscan,
+                preleaf_nonleaf,
+                max_op1_fast,
+                max_op1_bscan,
+                max_op2_fast,
+                max_op2_bscan,
+                self.unary_all_mask,
+                self.unary_leaf_mask,
+                flags,
+                Self::buf::<Num>(&self.all_cache_out_dims),
+                Self::buf::<u64>(&self.d_cache_lvl_info),
+                Self::buf::<u32>(&self.d_hash_bloom),
+                self.bloom_word_mask,
+                Self::buf::<u64>(&self.d_global_hash),
+                self.global_hash_mask,
+                Self::buf::<u32>(&left.meta),
+                Self::buf::<u64>(&left.var_counts),
+                left.out_dims_base,
+                left.count,
+                left.global_id_base,
+                Self::buf::<u32>(&right.meta),
+                Self::buf::<u64>(&right.var_counts),
+                right.out_dims_base,
+                right.count,
+                right.global_id_base,
+                target_len as u32,
+                c1.out_dims_base,
+                c1.count,
+                Self::buf::<u32>(&c1.meta),
+                Self::buf::<u64>(&c1.var_counts),
+                c1.global_id_base,
+                Self::buf::<Num>(&c1.bkt_out0),
+                Self::buf::<u64>(&c1.bkt_ranges),
+                Self::buf::<u64>(&c1.out0_hash),
+                c1.num_buckets,
+                c1.out0_hash_mask,
+                c2.out_dims_base,
+                c2.count,
+                Self::buf::<u32>(&c2.meta),
+                Self::buf::<u64>(&c2.var_counts),
+                c2.global_id_base,
+                Self::buf::<Num>(&c2.bkt_out0),
+                Self::buf::<u64>(&c2.bkt_ranges),
+                Self::buf::<u64>(&c2.out0_hash),
+                c2.num_buckets,
+                c2.out0_hash_mask,
+                Self::buf::<Num>(&self.d_goal),
+                Self::buf::<Num>(&self.d_inputs),
+                Self::buf::<u32>(&self.d_local_trace_bases),
+                Self::buf::<u32>(&self.d_matches),
+                Self::buf::<u32>(&self.d_match_count),
+            );
+        }
+    }
+
+    pub(super) fn fused_unary(&self, parent_level: usize, parent_count: usize, target_len: usize) {
+        if parent_count == 0 || self.unary_all_mask == 0 {
+            return;
+        }
+        let c1 = self.cache_levels[1].as_ref().unwrap();
+        let c2 = self.cache_levels[2].as_ref().unwrap();
+        let (s_dims, s_meta, s_vc, s_base, s_stride, _) = self.src_args(false, parent_level);
+        let addr = self.addr_type_for(&[
+            &self.all_cache_out_dims,
+            &s_dims,
+            &self.d_frontier_traces,
+            &self.d_global_hash,
+        ]);
+        let flags = pack_kernel_flags(
+            false,
+            false,
+            false,
+            target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL,
+            self.goal_is_binary,
+            false,
+        );
+        let preleaf_fast = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, false);
+        let preleaf_bscan = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, true);
+        let preleaf_nonleaf = self.op_mask(1, MAX_LENGTH.saturating_sub(1), false, false);
+        let max_op1_fast = self.op_mask(1, MAX_LENGTH, true, false);
+        let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
+        let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
+        let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
+        unsafe {
+            k_fused_unary::launch_unchecked(
+                &self.client,
+                Self::grid_1d(parent_count as u64),
+                CubeDim::new_1d(BLOCK_SIZE as u32),
+                addr,
+                self.unary_all_mask,
+                preleaf_fast,
+                preleaf_bscan,
+                preleaf_nonleaf,
+                max_op1_fast,
+                max_op1_bscan,
+                max_op2_fast,
+                max_op2_bscan,
+                self.unary_leaf_mask,
+                flags,
+                Self::buf::<Num>(&self.all_cache_out_dims),
+                Self::buf::<u64>(&self.d_cache_lvl_info),
+                Self::buf::<u32>(&self.d_hash_bloom),
+                self.bloom_word_mask,
+                Self::buf::<u64>(&self.d_global_hash),
+                self.global_hash_mask,
+                Self::buf::<Num>(&s_dims),
+                Self::buf::<u32>(&s_meta),
+                Self::buf::<u64>(&s_vc),
+                parent_level as u32,
+                s_base,
+                s_stride,
+                parent_count,
+                target_len as u32,
+                c1.out_dims_base,
+                c1.count,
+                Self::buf::<u32>(&c1.meta),
+                Self::buf::<u64>(&c1.var_counts),
+                c1.global_id_base,
+                Self::buf::<Num>(&c1.bkt_out0),
+                Self::buf::<u64>(&c1.bkt_ranges),
+                Self::buf::<u64>(&c1.out0_hash),
+                c1.num_buckets,
+                c1.out0_hash_mask,
+                c2.out_dims_base,
+                c2.count,
+                Self::buf::<u32>(&c2.meta),
+                Self::buf::<u64>(&c2.var_counts),
+                c2.global_id_base,
+                Self::buf::<Num>(&c2.bkt_out0),
+                Self::buf::<u64>(&c2.bkt_ranges),
+                Self::buf::<u64>(&c2.out0_hash),
+                c2.num_buckets,
+                c2.out0_hash_mask,
+                Self::buf::<Num>(&self.d_goal),
+                Self::buf::<Num>(&self.d_inputs),
+                Self::buf::<u32>(&self.d_frontier_traces),
+                Self::buf::<u32>(&self.d_trace_bases),
+                Self::buf::<u32>(&self.d_local_trace_bases),
+                Self::buf::<u32>(&self.d_matches),
+                Self::buf::<u32>(&self.d_match_count),
+            );
+        }
+    }
+
+    pub(super) fn fused_parens(&self, parent_level: usize, parent_count: usize, target_len: usize) {
+        if parent_count == 0 {
+            return;
+        }
+        let c1 = self.cache_levels[1].as_ref().unwrap();
+        let c2 = self.cache_levels[2].as_ref().unwrap();
+        let (s_dims, s_meta, s_vc, s_base, s_stride, _) = self.src_args(false, parent_level);
+        let addr = self.addr_type_for(&[
+            &self.all_cache_out_dims,
+            &s_dims,
+            &self.d_frontier_traces,
+            &self.d_global_hash,
+        ]);
+        let flags = pack_kernel_flags(
+            false,
+            false,
+            false,
+            target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL,
+            self.goal_is_binary,
+            false,
+        );
+        let preleaf_fast = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, false);
+        let preleaf_bscan = self.op_mask(1, MAX_LENGTH.saturating_sub(1), true, true);
+        let preleaf_nonleaf = self.op_mask(1, MAX_LENGTH.saturating_sub(1), false, false);
+        let max_op1_fast = self.op_mask(1, MAX_LENGTH, true, false);
+        let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
+        let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
+        let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
+        unsafe {
+            k_fused_parens::launch_unchecked(
+                &self.client,
+                Self::grid_1d(parent_count as u64),
+                CubeDim::new_1d(BLOCK_SIZE as u32),
+                addr,
+                preleaf_fast,
+                preleaf_bscan,
+                preleaf_nonleaf,
+                max_op1_fast,
+                max_op1_bscan,
+                max_op2_fast,
+                max_op2_bscan,
+                self.unary_all_mask,
+                self.unary_leaf_mask,
+                flags,
+                Self::buf::<Num>(&self.all_cache_out_dims),
+                Self::buf::<u64>(&self.d_cache_lvl_info),
+                Self::buf::<u32>(&self.d_hash_bloom),
+                self.bloom_word_mask,
+                Self::buf::<u64>(&self.d_global_hash),
+                self.global_hash_mask,
+                Self::buf::<Num>(&s_dims),
+                Self::buf::<u32>(&s_meta),
+                Self::buf::<u64>(&s_vc),
+                parent_level as u32,
+                s_base,
+                s_stride,
+                parent_count,
+                target_len as u32,
+                c1.out_dims_base,
+                c1.count,
+                Self::buf::<u32>(&c1.meta),
+                Self::buf::<u64>(&c1.var_counts),
+                c1.global_id_base,
+                Self::buf::<Num>(&c1.bkt_out0),
+                Self::buf::<u64>(&c1.bkt_ranges),
+                Self::buf::<u64>(&c1.out0_hash),
+                c1.num_buckets,
+                c1.out0_hash_mask,
+                c2.out_dims_base,
+                c2.count,
+                Self::buf::<u32>(&c2.meta),
+                Self::buf::<u64>(&c2.var_counts),
+                c2.global_id_base,
+                Self::buf::<Num>(&c2.bkt_out0),
+                Self::buf::<u64>(&c2.bkt_ranges),
+                Self::buf::<u64>(&c2.out0_hash),
+                c2.num_buckets,
+                c2.out0_hash_mask,
+                Self::buf::<Num>(&self.d_goal),
+                Self::buf::<Num>(&self.d_inputs),
+                Self::buf::<u32>(&self.d_frontier_traces),
+                Self::buf::<u32>(&self.d_trace_bases),
+                Self::buf::<u32>(&self.d_local_trace_bases),
+                Self::buf::<u32>(&self.d_matches),
+                Self::buf::<u32>(&self.d_match_count),
+            );
+        }
+    }
+
     pub(super) fn emit_bin_nonleaf_batched(
         &mut self,
         is_root: bool,
