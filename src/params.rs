@@ -33,20 +33,27 @@ pub const INPUTS: &[Input] = &[Input {
 pub struct MatcherConfig;
 
 impl MatcherConfig {
-    /// `match_one(i, o)` accepts only `o == GOAL[i]`; enables out0 hash probing
-    /// and binary-only leaf pruning.
+    /// Set `true` when `match_one(i, o)` accepts only `o == GOAL[i]` (enables out0
+    /// hashing and binary-only leaf pruning); `false` allows custom output matching.
     pub const EXACT_GOAL: bool = true;
 
-    /// Check leaf candidates output-by-output instead of materializing all outputs.
-    /// Keep `true` for early rejection; `false` calls `match_all` directly.
+    /// Set `true` to check leaf candidates output-by-output for early rejection;
+    /// `false` materializes outputs and calls `match_all` directly.
     pub const MATCH_1BY1: bool = true;
 
-    /// Max expressions per `output[0]` bucket (`None` disables CPU/GPU bucketing).
-    /// Pruned via `match_one(0, _)`; enables out0 hashing when `EXACT_GOAL` is set.
+    /// `output[0]` bucket cap (`Some(1024)` default; must be `>= 32`). Smaller
+    /// buckets scan faster, larger buckets reduce bucket metadata.
+    /// `None` disables bucketing and out0 hashing when `EXACT_GOAL` is set.
     pub const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
 
-    /// Highest length using `output_has_conflict` pruning on CPU/GPU (`0` disables).
-    pub const MAX_CONFLICT_LENGTH: usize = MAX_LENGTH.saturating_sub(4);
+    /// Apply `output_has_conflict` pruning at lengths `<=` this (`0` disables).
+    /// Defaults to `MAX_LENGTH - 4` with GPU support and `MAX_LENGTH - 2` on CPU;
+    /// lower it if the pairwise conflict check costs more than it prunes.
+    pub const MAX_CONFLICT_LENGTH: usize = if cfg!(feature = "gpu") {
+        MAX_LENGTH.saturating_sub(4)
+    } else {
+        MAX_LENGTH.saturating_sub(2)
+    };
 }
 
 /// CPU matcher; methods can read `GOAL` and `INPUTS` from `src/params.rs`.
@@ -162,29 +169,32 @@ impl GpuMatcher {
 pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
 pub const MAX_LENGTH: usize = 14;
-/// Recommended: `MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU
+/// Recommended: `MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU.
+/// Must satisfy `1 <= MAX_CACHE_LENGTH < MAX_LENGTH`.
 pub const MAX_CACHE_LENGTH: usize = 9;
-/// Highest GPU frontier level deduplicated at flush entry (0 disables).
+/// Deduplicate GPU frontier levels `<=` this at flush entry (default
+/// `MAX_LENGTH - 3`). Raise to dedupe more levels or lower to save dedupe time;
+/// `0` disables (as does `PYSEARCH_GPU_DEDUPE=0`).
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub const FRONTIER_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
-/// Highest target length pruned by the global cached-output hash (`0` disables).
-/// Defaults to `MAX_LENGTH - 2` on CPU and `MAX_LENGTH - 3` with GPU compiled.
+/// Prune with the cached-output hash at target lengths `<=` this (`0` disables).
+/// Defaults to `MAX_LENGTH - 2` on CPU and `MAX_LENGTH - 3` with GPU compiled;
+/// raise to prune more levels or lower if hash lookup overhead dominates.
 pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = if cfg!(feature = "gpu") {
     MAX_LENGTH.saturating_sub(3)
 } else {
     MAX_LENGTH.saturating_sub(2)
 };
-/// Lowest GPU level handled by the fused tail (`MAX_LENGTH - 2` for the last
-/// level, `MAX_LENGTH - 3` for both frames; above `MAX_LENGTH - 2` disables).
+/// Lowest GPU level handled by the fused tail: `MAX_LENGTH - 2` fuses the last
+/// frame level (default); `MAX_LENGTH - 3` fuses both final frame levels and
+/// requires a lower `FRONTIER_DEDUPE_MAX_LVL`. Set above `MAX_LENGTH - 2` to disable.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-pub const MIN_FUSED_LVL: usize = if MAX_LENGTH >= 4 {
-    MAX_LENGTH - 2
-} else {
-    MAX_LENGTH
-};
+pub const MIN_FUSED_LVL: usize = MAX_LENGTH.saturating_sub(2);
+/// CPU lengths `>=` this use Rayon (default `MAX_CACHE_LENGTH + 1`); lower to
+/// parallelize earlier, or set above `MAX_LENGTH` to disable.
 pub const MIN_MULTITHREAD_LENGTH: usize = MAX_CACHE_LENGTH + 1;
 pub const LITERALS: &[Num] = &[];
-/// If not 0, include all numbers in 1..=MAX_LITERAL in addition to LITERALS.
+/// Include all numbers in `1..=MAX_LITERAL` in addition to `LITERALS`; set `0` to disable.
 pub const MAX_LITERAL: Num = 99;
 
 crate::define_binary_operators! {
@@ -232,9 +242,10 @@ crate::define_unary_operators! {
 
 /// If set, e.g. to `Some(-159236)`, this arbitrary number is chosen to represent errors.
 /// That is, pysearch will pretend 1/0 = -159236, and -159236 * 2 = -159236, and so on.
+/// `None` disables error modeling.
 pub const ERROR_VALUE: Option<Num> = None;
 
 /// Apply invertible operators on GOAL and cached expressions to find
 /// expressions up to 2*MAX_CACHE_LENGTH+1 length.
-/// Does not support custom Matcher.
+/// Does not support custom Matcher; `false` disables this search.
 pub const ENABLE_INVERSE_SEARCH: bool = false;

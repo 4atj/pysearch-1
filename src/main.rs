@@ -35,6 +35,46 @@ fn validate_input() {
         MIN_MULTITHREAD_LENGTH >= 1,
         "MIN_MULTITHREAD_LENGTH must be at least 1"
     );
+    assert!(
+        GLOBAL_HASH_DEDUPE_MAX_LVL <= MAX_LENGTH,
+        "GLOBAL_HASH_DEDUPE_MAX_LVL ({GLOBAL_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+    );
+    assert!(
+        MatcherConfig::MAX_CONFLICT_LENGTH <= MAX_LENGTH,
+        "MatcherConfig::MAX_CONFLICT_LENGTH ({}) must be at most MAX_LENGTH ({MAX_LENGTH})",
+        MatcherConfig::MAX_CONFLICT_LENGTH
+    );
+
+    #[cfg(feature = "gpu")]
+    {
+        assert!(
+            FRONTIER_DEDUPE_MAX_LVL <= MAX_LENGTH,
+            "FRONTIER_DEDUPE_MAX_LVL ({FRONTIER_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+        );
+        assert!(
+            MIN_FUSED_LVL <= MAX_LENGTH,
+            "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+        );
+        if MIN_FUSED_LVL <= MAX_LENGTH.saturating_sub(2) {
+            assert!(
+                MAX_LENGTH >= 4,
+                "Fused tail requires MAX_LENGTH >= 4 (got {MAX_LENGTH}); raise MIN_FUSED_LVL above MAX_LENGTH - 2 to disable it"
+            );
+            assert!(
+                MIN_FUSED_LVL >= MAX_LENGTH - 3,
+                "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at least MAX_LENGTH - 3 ({}) when the fused tail is enabled",
+                MAX_LENGTH - 3
+            );
+            assert!(
+                MIN_FUSED_LVL > FRONTIER_DEDUPE_MAX_LVL,
+                "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be greater than FRONTIER_DEDUPE_MAX_LVL ({FRONTIER_DEDUPE_MAX_LVL}) when the fused tail is enabled"
+            );
+            assert!(
+                MAX_CACHE_LENGTH >= 2,
+                "Fused tail requires MAX_CACHE_LENGTH >= 2 (got {MAX_CACHE_LENGTH})"
+            );
+        }
+    }
 
     if MatcherConfig::EXACT_GOAL && !MatcherConfig::MATCH_1BY1 {
         eprintln!(

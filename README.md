@@ -21,17 +21,19 @@ In `src/main.rs` you can change the `#[path = "params.rs"]` attribute to manage 
 
 ### Configuration (`src/params.rs`)
 
+Invalid inputs and thresholds fail fast in `validate_input` (`src/main.rs`).
+
 - **`INPUTS` / `GOAL`**: Define each input variable (`name`, `vec`, `min_uses`, `max_uses`) and the target `GOAL` output slice.
 - **`MAX_LENGTH` / `MAX_CACHE_LENGTH`**:
   - Lengths `1..=MAX_CACHE_LENGTH` are cached in memory and deduplicated by output vector (keeping highest precedence).
   - Lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` are searched without caching full expression trees.
   - Defaults: `MAX_LENGTH = 14`, `MAX_CACHE_LENGTH = 9`. Recommended: `MAX_CACHE_LENGTH = MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU.
-- **`FRONTIER_DEDUPE_MAX_LVL`**: Highest GPU frontier level deduplicated at flush entry (default `MAX_LENGTH - 3`; `0` disables).
+- **`FRONTIER_DEDUPE_MAX_LVL`**: Highest GPU frontier level deduplicated at flush entry (default `MAX_LENGTH - 3`; `0` or `PYSEARCH_GPU_DEDUPE=0` disables).
 - **`GLOBAL_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash on CPU and GPU (default `MAX_LENGTH - 2` for CPU builds, `MAX_LENGTH - 3` when GPU support is compiled; `0` disables).
-- **`MIN_FUSED_LVL`**: Lowest GPU level handled by the fused tail. Valid enabled values are `MAX_LENGTH - 3` (both final frame levels) and `MAX_LENGTH - 2` (last frame level only, default); set above `MAX_LENGTH - 2` to disable.
-- **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism.
-- **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL`.
-- **`MatcherConfig`**: Namespace for shared CPU/GPU matcher settings: `EXACT_GOAL` (exact-goal matching), `MATCH_1BY1` (one-by-one leaf matching), `MAX_BUCKET_SIZE` (`output[0]` bucket size; `None` disables bucketing), and `MAX_CONFLICT_LENGTH` (highest length using `output_has_conflict` pruning, default `MAX_LENGTH - 4`; `0` disables).
+- **`MIN_FUSED_LVL`**: Lowest GPU level handled by the fused tail (default `MAX_LENGTH - 2`; enabled values are `MAX_LENGTH - 2` or `MAX_LENGTH - 3`, and it must exceed `FRONTIER_DEDUPE_MAX_LVL`; set above `MAX_LENGTH - 2` to disable).
+- **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism (set above `MAX_LENGTH` to disable).
+- **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL` (`0` disables the numeric range).
+- **`MatcherConfig`**: Namespace for shared CPU/GPU matcher settings: `EXACT_GOAL` (exact-goal matching; `false` disables exact-goal pruning/hashing), `MATCH_1BY1` (element-by-element leaf checks; `false` calls `match_all` directly), `MAX_BUCKET_SIZE` (`output[0]` bucket size; `None` disables bucketing), and `MAX_CONFLICT_LENGTH` (highest length using `output_has_conflict` pruning; `0` disables; default `MAX_LENGTH - 4` with GPU support, `MAX_LENGTH - 2` on CPU).
 - **`Matcher` / `GpuMatcher`**: Custom output matching API. CPU `Match::new()` uses global `GOAL` / `INPUTS` directly. GPU `GpuMatcher::new()` receives `goal` and the 2D CubeCL `Tensor<Num>` inputs (shape `[INPUTS.len(), GOAL.len()]`, row-major) on each `match_one`, `match_all`, and `match_final` call; `output_has_conflict` receives `goal`. `GpuMatcher::match_all` is an associated function that creates a fresh matcher and runs `match_final` internally. Override these methods as needed.
 - **`ERROR_VALUE` / `ENABLE_INVERSE_SEARCH`**: Optional sentinel value for domain/division errors and invertible-operator search up to `2 * MAX_CACHE_LENGTH + 1`.
 

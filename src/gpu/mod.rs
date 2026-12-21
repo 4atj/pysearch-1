@@ -61,49 +61,11 @@ pub fn check_gpu_supported() -> Result<(), String> {
     if MAX_LENGTH > 31 {
         return Err(format!("MAX_LENGTH ({MAX_LENGTH}) exceeds 31"));
     }
-    if MAX_CACHE_LENGTH == 0 || MAX_CACHE_LENGTH >= MAX_LENGTH {
-        return Err(format!(
-            "MAX_CACHE_LENGTH ({MAX_CACHE_LENGTH}) must be in 1..MAX_LENGTH ({MAX_LENGTH})"
-        ));
-    }
     if MAX_LENGTH - MAX_CACHE_LENGTH > MAX_GPU_STEPS {
         return Err(format!(
             "MAX_LENGTH - MAX_CACHE_LENGTH ({}) exceeds MAX_GPU_STEPS ({MAX_GPU_STEPS})",
             MAX_LENGTH - MAX_CACHE_LENGTH
         ));
-    }
-    if GLOBAL_HASH_DEDUPE_MAX_LVL > MAX_LENGTH {
-        return Err(format!(
-            "GLOBAL_HASH_DEDUPE_MAX_LVL ({GLOBAL_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
-        ));
-    }
-    if MIN_FUSED_LVL <= FRONTIER_DEDUPE_MAX_LVL {
-        return Err(format!(
-            "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be greater than FRONTIER_DEDUPE_MAX_LVL ({FRONTIER_DEDUPE_MAX_LVL})"
-        ));
-    }
-    if MIN_FUSED_LVL > MAX_LENGTH {
-        return Err(format!(
-            "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
-        ));
-    }
-    if MIN_FUSED_LVL <= MAX_LENGTH.saturating_sub(2) {
-        if MAX_LENGTH < 4 {
-            return Err(format!(
-                "Fused tail requires MAX_LENGTH >= 4 (got {MAX_LENGTH}); raise MIN_FUSED_LVL above MAX_LENGTH - 2 to disable it"
-            ));
-        }
-        if MIN_FUSED_LVL < MAX_LENGTH - 3 {
-            return Err(format!(
-                "MIN_FUSED_LVL ({MIN_FUSED_LVL}) must be at least MAX_LENGTH - 3 ({}) when the fused tail is enabled",
-                MAX_LENGTH - 3
-            ));
-        }
-        if MAX_CACHE_LENGTH < 2 {
-            return Err(format!(
-                "Fused tail requires MAX_CACHE_LENGTH >= 2 (got {MAX_CACHE_LENGTH})"
-            ));
-        }
     }
     if BINARY_OPERATORS.len() > MAX_GPU_BIN_OPS {
         return Err(format!(

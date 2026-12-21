@@ -4,7 +4,7 @@ Core crate entry point, expression representation, matching interface, and searc
 
 ## Files
 
-- **`main.rs`**: Validates `INPUTS` / `GOAL` / length bounds, runs CPU levels `1..=MAX_CACHE_LENGTH`, then dispatches `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` to either CPU (`search/`) or GPU (`gpu/`) and optionally runs `find_expressions_inverse`.
+- **`main.rs`**: Validates inputs, lengths, thresholds, and matcher settings, runs CPU levels `1..=MAX_CACHE_LENGTH`, then dispatches `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` to either CPU (`search/`) or GPU (`gpu/`) and optionally runs `find_expressions_inverse`.
 - **`params.rs`**: Compile-time search configuration (`Num`, `INPUTS`, `GOAL`, `MAX_LENGTH`, `MAX_CACHE_LENGTH`, `FRONTIER_DEDUPE_MAX_LVL`, `GLOBAL_HASH_DEDUPE_MAX_LVL`, `MIN_FUSED_LVL`, `MIN_MULTITHREAD_LENGTH`, `MatcherConfig` (`EXACT_GOAL`, `MATCH_1BY1`, `MAX_BUCKET_SIZE`, `MAX_CONFLICT_LENGTH`), `LITERALS`, `MAX_LITERAL`, operator lists, `ERROR_VALUE`, `ENABLE_INVERSE_SEARCH`, `Matcher`, and `GpuMatcher`). CPU `Matcher` uses global `GOAL` / `INPUTS`; GPU `GpuMatcher` receives `goal` plus a 2D CubeCL `Tensor<Num>` (`shape = [INPUTS.len(), GOAL.len()]`) per call, and its associated `match_all` creates a fresh matcher and calls `match_final` internally.
 - **`expr.rs`**:
   - `Expr`: AST node storing `left`/`right` `NonNull<Expr>` pointers into lower cache levels, `op_idx`, `var_count`, and evaluated `output: Vector`.

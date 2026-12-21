@@ -7,7 +7,7 @@ Handles uncached root lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` via GPU brea
 ## Files
 
 - **`mod.rs`**:
-  - `check_gpu_supported`: validates `Num` width (`16`/`32`/`64`-bit), `INPUTS.len() <= 8`, `MAX_LENGTH <= 31`, cache/dedupe/fused threshold constraints, and operator limits.
+  - `check_gpu_supported`: validates `Num` width (`16`/`32`/`64`-bit), `INPUTS.len() <= 8`, `MAX_LENGTH <= 31`, GPU step/operator limits, and backend initialization.
   - `GpuSearchContext`: sizes VRAM from `PYSEARCH_VRAM_BUDGET_MB` or `DEFAULT_VRAM_PCT` (with `HARD_VRAM_PCT` ceiling and `POOL_PACKING_PCT`), uploads `GOAL` and the row-major `matcher::inputs_buffer()` backing buffer as a 2D `TensorArg` (shape `[NUM_INPUTS, GOAL_LEN]`, strides `[GOAL_LEN, 1]`), plans frontier capacities via `plan_frontier_caps`/`raise_cap` and retries allocation on failure, builds operator bitmasks per mode, runs `search_root_len` and `flush_frontier_level` (which dedupes the frontier level on-device and dispatches fused-tail kernels at `MIN_FUSED_LVL..=MAX_LENGTH-2`, see `launch.rs`/`kernels/`), and reconstructs/prints matches on CPU via `reconstruct_and_print`.
 - **`cache.rs`**:
   - `prepare_cache_level_meta` / `rebuild_cache_out_dims` / `upload_cache_level`: uploads SoA `all_cache_out_dims`, packed `meta`, `var_counts`, `out0` buckets (`bkt_*`, `scan_bkt_*`), and `out0_hash` per level.
