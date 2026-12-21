@@ -67,6 +67,11 @@ pub fn check_gpu_supported() -> Result<(), String> {
             MAX_LENGTH - MAX_CACHE_LENGTH
         ));
     }
+    if GLOBAL_HASH_DEDUPE_MAX_LVL > MAX_LENGTH {
+        return Err(format!(
+            "GLOBAL_HASH_DEDUPE_MAX_LVL ({GLOBAL_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+        ));
+    }
     if BINARY_OPERATORS.len() > MAX_GPU_BIN_OPS {
         return Err(format!(
             "BINARY_OPERATORS count {} exceeds MAX_GPU_BIN_OPS ({MAX_GPU_BIN_OPS})",
@@ -338,7 +343,11 @@ impl GpuSearchContext {
             .min((u32::MAX as u64).saturating_sub(1));
 
         let max_buf_per_item = per_item_out_dims.max(std::mem::size_of::<u64>() as u64);
+        // Keep the largest per-level buffer (out_dims) inside the 32-bit
+        // address range: buffers above u32::MAX bytes need 64-bit
+        // addressing, which the frontier probe/bind path does not accept.
         let max_cap_per_lvl = (max_single_buf_bytes / max_buf_per_item)
+            .min((u32::MAX as u64) / max_buf_per_item)
             .min((u32::MAX as u64) / 2)
             .min(usize::MAX as u64) as usize;
 
@@ -529,7 +538,16 @@ impl GpuSearchContext {
     pub fn new(cache: &Cache, hashset_cache: &HashSetCache) -> Result<Self, String> {
         let client = active_client()?;
 
-        let dev_max = client.properties().memory.max_memory().filter(|&m| m > 0);
+        let client_props = client.properties();
+        let dev_max = client_props.memory.max_memory().filter(|&m| m > 0);
+        let max_page_size = client_props.memory.max_page_size;
+        let max_page_limit = if max_page_size > 0 {
+            // Leave headroom below the pool's single-allocation page limit:
+            // allocating exactly at the limit can fail bind/probe on CUDA.
+            max_page_size.saturating_sub(max_page_size / 8)
+        } else {
+            u64::MAX
+        };
 
         let user_limit = std::env::var("PYSEARCH_VRAM_BUDGET_MB")
             .ok()
@@ -562,14 +580,7 @@ impl GpuSearchContext {
             (None, None) => target_vram_budget,
         };
 
-        let max_single_buf_bytes = match std::env::var("PYSEARCH_MAX_BUFFER_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&mb| mb > 0)
-        {
-            Some(mb) => mb.saturating_mul(1024 * 1024).min(target_vram_budget),
-            None => target_vram_budget,
-        };
+        let max_single_buf_bytes = target_vram_budget.min(max_page_limit);
 
         let goal_is_binary = !Matcher::EXACT_GOAL
             || GOAL
@@ -747,8 +758,12 @@ impl GpuSearchContext {
                         last_err = e;
                         ctx.release_frontiers();
                         let is_vram_ceiling = last_err.contains("safety ceiling");
+                        // Planner caps single buffers to the device page size,
+                        // so a probe failure here means aggregate pressure, not
+                        // an oversized buffer: shrink the budget, not buf_limit.
+                        let is_probe = last_err.starts_with("Failed to bind/probe");
                         avail_budget = avail_budget * 85 / 100;
-                        if !is_vram_ceiling && buf_limit > 128 * 1024 * 1024 {
+                        if !is_vram_ceiling && !is_probe && buf_limit > 128 * 1024 * 1024 {
                             buf_limit = (buf_limit / 2).max(128 * 1024 * 1024);
                         }
                     }
