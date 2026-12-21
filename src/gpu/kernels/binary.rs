@@ -8,8 +8,7 @@ use super::bin_ops::*;
 use super::dispatch::*;
 use super::helpers::*;
 use super::unary::dispatch_unary_leaf_item;
-use crate::matcher::Match as _;
-use crate::params::{Matcher, Num};
+use crate::params::{MatcherConfig, Num};
 
 macro_rules! gen_gpu_bin_kernel_dispatchers {
     ($([$idx:expr => $_Op:ty]),* $(,)?) => {
@@ -42,7 +41,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             inner_out0_hash: &[u64],
             inner_num_buckets: usize,
             inner_out0_hash_mask: u32,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -103,7 +102,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             inner_level: u32,
             cache_out_dims: &[Num],
             outer_dims: &[Num],
-            goal: &[Num], _inputs: &[Num],
+            goal: &[Num], _inputs: &Tensor<Num>,
         ) -> u32 {
             let mut active = 0u32;
             $(
@@ -117,7 +116,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
                         outer_level_or_len,
                         inner_level,
                     ) {
-                        if comptime!(Matcher::EXACT_GOAL) {
+                        if comptime!(MatcherConfig::EXACT_GOAL) {
                             let st = op_solve_out0(comptime!($idx), is_bwd, outer_out0, goal0);
                             if st.cls == comptime!(CLS_BUCKET_SCAN) {
                                 let dim_ok = outer_can_match_all_dims(
@@ -174,7 +173,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             inner_meta_buf: &[u32],
             inner_vc_buf: &[u64],
             inner_global_id_base: u32,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -237,7 +236,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             inner_level: u32,
             cache_out_dims: &[Num],
             outer_dims: &[Num],
-            goal: &[Num], _inputs: &[Num],
+            goal: &[Num], _inputs: &Tensor<Num>,
         ) -> u32 {
             let mut active = 0u32;
             $(
@@ -251,7 +250,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
                         outer_level_or_len,
                         inner_level,
                     ) {
-                        if comptime!(Matcher::EXACT_GOAL) {
+                        if comptime!(MatcherConfig::EXACT_GOAL) {
                             let st = op_solve_out0(comptime!($idx), is_bwd, outer_out0, goal0);
                             let not_none = st.cls != comptime!(CLS_TARGETS)
                                 || st.n_targets > 0u32
@@ -305,7 +304,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             j: usize,
             cache_out_dims: &[Num],
             outer_dims: &[Num],
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -374,7 +373,7 @@ macro_rules! gen_gpu_bin_kernel_dispatchers {
             target_len: u32,
             cache_out_dims: &[Num],
             l_dims: &[Num],
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -547,7 +546,7 @@ pub fn k_bin_leaf_fast(
     inner_out0_hash_mask: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -675,7 +674,7 @@ pub fn k_bin_leaf_bucket_scan(
     buckets_per_block_y: usize,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -895,7 +894,7 @@ pub fn k_bin_leaf_flat(
     items_per_block_y: usize,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1065,7 +1064,7 @@ pub fn k_bin_preleaf_unary(
     r_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1256,7 +1255,7 @@ fn nonleaf_emit_passes(
     global_hash_mask: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -1430,7 +1429,7 @@ pub fn k_bin_nonleaf_emit(
     r_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],

@@ -5,9 +5,8 @@ use cubecl::prelude::*;
 use super::super::matcher::*;
 use super::super::ops::*;
 use super::dispatch::*;
-use crate::matcher::Match as _;
 use crate::operator::OP_BINARY_INDEX_TABLE;
-use crate::params::{GpuMatcher, Matcher, Num, MAX_CACHE_LENGTH};
+use crate::params::{GpuMatcher, MatcherConfig, Num, MAX_CACHE_LENGTH};
 
 #[cube]
 pub(super) fn load_src_out0(
@@ -393,11 +392,7 @@ fn bin_tail_dim_val(
     BinResult { ok: res.ok, val }
 }
 
-// Scalar early dimension rejection: evaluates dim0 and then walks
-// dims 1..GOAL_LEN, short-circuiting immediately on the first failing
-// dimension. Used by MATCH_1BY1 callers that can reject a candidate before
-// loading its metadata/var-count fields or final matcher state. Kept as a
-// scalar loop: compile-time tile unrolling bloated the hot leaf kernels.
+// Scalar dim check for MATCH_1BY1 (avoids tile-unrolling bloat in hot leaf kernels).
 #[cube]
 pub(super) fn bin_tail_dims_match_early(
     #[comptime] op_pos: usize,
@@ -415,7 +410,7 @@ pub(super) fn bin_tail_dims_match_early(
     r_idx: usize,
     r0_val: Num,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
 ) -> bool {
     let mut m = GpuMatcher::new();
     let mut ok = m.match_one(0usize, r0_val, goal, inputs);
@@ -454,7 +449,7 @@ pub(super) fn bin_tail_final_match(
     el_vc: u64,
     er_vc: u64,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
 ) -> bool {
     let mut m = GpuMatcher::new();
     m.match_final(
@@ -486,7 +481,7 @@ pub(super) fn check_bin_tail_match(
     r_idx: usize,
     r0_val: Num,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     final_op_idx: u8,
     el_meta: u32,
     er_meta: u32,
@@ -494,7 +489,7 @@ pub(super) fn check_bin_tail_match(
     er_vc: u64,
 ) -> bool {
     let mut ok = true;
-    if comptime!(Matcher::MATCH_1BY1) {
+    if comptime!(MatcherConfig::MATCH_1BY1) {
         let mut m = GpuMatcher::new();
         if !m.match_one(0usize, r0_val, goal, inputs) {
             ok = false;
@@ -659,7 +654,7 @@ pub(super) fn check_leaf_bucket(
     inner_vc_buf: &[u64],
     inner_global_id_base: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -685,11 +680,9 @@ pub(super) fn check_leaf_bucket(
     for j in (b_start as usize)..end {
         let li = if is_backward { j } else { outer_idx };
         let ri = if is_backward { outer_idx } else { j };
-        // Cheap arithmetic rejection comes before any metadata/var-count work:
-        // most same-out0 candidates fail a tail dimension, so avoid loading
-        // inner meta/vc and checking structural applicability for them.
+        // Arithmetic reject before loading inner meta/vc or checking structure.
         let mut dims_ok = true;
-        if comptime!(Matcher::MATCH_1BY1) {
+        if comptime!(MatcherConfig::MATCH_1BY1) {
             dims_ok = bin_tail_dims_match_early(
                 op_pos,
                 false,
@@ -727,7 +720,7 @@ pub(super) fn check_leaf_bucket(
                         let el_vc = if is_backward { inner_vc } else { outer_vc };
                         let er_vc = if is_backward { outer_vc } else { inner_vc };
                         let mut ok_tail = false;
-                        if comptime!(Matcher::MATCH_1BY1) {
+                        if comptime!(MatcherConfig::MATCH_1BY1) {
                             ok_tail = bin_tail_final_match(
                                 false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
                             );
@@ -844,7 +837,7 @@ pub(super) fn emit_to_frontier(
     }
     if should_push {
         if comptime!(!HAS_UNLIMITED_VAR) {
-            if target_len <= comptime!(Matcher::MAX_CONFLICT_LENGTH as u32) {
+            if target_len <= comptime!(MatcherConfig::MAX_CONFLICT_LENGTH as u32) {
                 if gpu_all_max_uses(new_vc) {
                     let mut matcher = GpuMatcher::new();
                     if matcher.output_has_conflict(out_buf, goal) {

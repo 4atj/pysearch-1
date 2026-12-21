@@ -1,7 +1,7 @@
 use super::*;
 
 // -----------------------------------------------------------------------------
-// SINGLE EXPR LOGIC (Used when Matcher::MAX_BUCKET_SIZE is None)
+// SINGLE EXPR LOGIC (Used when MatcherConfig::MAX_BUCKET_SIZE is None)
 // -----------------------------------------------------------------------------
 
 fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: &HashSetCache) {
@@ -16,7 +16,7 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
         return;
     }
 
-    if !Matcher::MATCH_1BY1 && is_leaf_expr(expr.op_idx, n) {
+    if !MatcherConfig::MATCH_1BY1 && is_leaf_expr(expr.op_idx, n) {
         return;
     }
 
@@ -27,14 +27,14 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
             .zip(INPUTS.iter())
             .all(|(&c, i)| c == i.max_uses);
 
-    if n <= Matcher::MAX_CONFLICT_LENGTH
+    if n <= MatcherConfig::MAX_CONFLICT_LENGTH
         && cant_use_more_vars
         && Matcher::output_has_conflict(&expr.output)
     {
         return;
     }
 
-    if n <= MAX_LENGTH - 2 {
+    if n <= GLOBAL_HASH_DEDUPE_MAX_LVL {
         let expr_ptr: NonNullExpr = (&expr).into();
         if let Some(e) = hashset_cache.get(&expr_ptr) {
             if e.as_ref().prec() >= expr.prec() {
@@ -76,13 +76,13 @@ fn visit_single_binary_op<Op: BinaryOpSpec>(
     var_count: VarCount,
     op_idx: OpIndex,
 ) {
-    if const { Matcher::EXACT_GOAL && !GOAL_IS_BINARY && Op::IS_BINARY_ONLY }
+    if const { MatcherConfig::EXACT_GOAL && !GOAL_IS_BINARY && Op::IS_BINARY_ONLY }
         && is_leaf_expr(op_idx, n)
     {
         return;
     }
     if can_apply_bin::<Op>(el, er) {
-        if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
+        if MatcherConfig::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
             let op_def = const { BinaryOp::of::<Op>() };
             if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
                 println!("{el}{op_idx}{er}");
@@ -224,7 +224,7 @@ fn visit_single_unary_op<Op: UnaryOpSpec>(
     op_idx: OpIndex,
 ) {
     if can_apply_unary::<Op>(er) {
-        if Matcher::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
+        if MatcherConfig::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
             let op_def = const { UnaryOp::of::<Op>() };
             if Matcher::match_unary_1by1(er, op_idx, &op_def) {
                 println!("{op_idx}{er}");

@@ -4,8 +4,7 @@ use cubecl::server::Handle;
 use super::{ops::*, CacheLevelGpu, GpuSearchContext};
 use crate::{
     expr::{ok_after_keyword, ok_before_keyword},
-    matcher::Match as _,
-    params::{Matcher, Num},
+    params::{MatcherConfig, Num},
     search::{Cache, HashSetCache},
 };
 
@@ -116,37 +115,37 @@ impl GpuSearchContext {
         }
 
         let num_scan_buckets = scan_bkt_out0.len();
-        let (num_buckets, hash_mask, bkt_out0_h, bkt_ranges_h, out0_hash_h) = if Matcher::EXACT_GOAL
-        {
-            let nb = bkt_out0.len();
-            // Packed-u64 slots (layout in ops.rs): load <= 1/8.
-            let hash_cap = nb.saturating_mul(8).max(16).next_power_of_two();
-            let mask = (hash_cap - 1) as u32;
-            let mut out0_hash = vec![OUT0_HASH_EMPTY; hash_cap];
-            for (b_idx, &out0) in bkt_out0.iter().enumerate() {
-                let fp = out0_fingerprint_host(out0);
-                let mut pos = (fmix32_host(fp) as usize) & (mask as usize);
-                while out0_hash[pos] != OUT0_HASH_EMPTY {
-                    pos = (pos + 1) & (mask as usize);
+        let (num_buckets, hash_mask, bkt_out0_h, bkt_ranges_h, out0_hash_h) =
+            if MatcherConfig::EXACT_GOAL {
+                let nb = bkt_out0.len();
+                // Packed-u64 slots (layout in ops.rs): load <= 1/8.
+                let hash_cap = nb.saturating_mul(8).max(16).next_power_of_two();
+                let mask = (hash_cap - 1) as u32;
+                let mut out0_hash = vec![OUT0_HASH_EMPTY; hash_cap];
+                for (b_idx, &out0) in bkt_out0.iter().enumerate() {
+                    let fp = out0_fingerprint_host(out0);
+                    let mut pos = (fmix32_host(fp) as usize) & (mask as usize);
+                    while out0_hash[pos] != OUT0_HASH_EMPTY {
+                        pos = (pos + 1) & (mask as usize);
+                    }
+                    out0_hash[pos] = pack_out0_hash_slot_host(b_idx, fp);
                 }
-                out0_hash[pos] = pack_out0_hash_slot_host(b_idx, fp);
-            }
-            (
-                nb,
-                mask,
-                self.client.create_from_slice(Num::as_bytes(&bkt_out0)),
-                self.client.create_from_slice(u64::as_bytes(&bkt_ranges)),
-                self.client.create_from_slice(u64::as_bytes(&out0_hash)),
-            )
-        } else {
-            (
-                0,
-                0,
-                self.client.empty(std::mem::size_of::<Num>()),
-                self.client.empty(std::mem::size_of::<u64>()),
-                self.client.empty(std::mem::size_of::<u64>()),
-            )
-        };
+                (
+                    nb,
+                    mask,
+                    self.client.create_from_slice(Num::as_bytes(&bkt_out0)),
+                    self.client.create_from_slice(u64::as_bytes(&bkt_ranges)),
+                    self.client.create_from_slice(u64::as_bytes(&out0_hash)),
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    self.client.empty(std::mem::size_of::<Num>()),
+                    self.client.empty(std::mem::size_of::<u64>()),
+                    self.client.empty(std::mem::size_of::<u64>()),
+                )
+            };
 
         self.cache_levels[level] = Some(CacheLevelGpu {
             count,

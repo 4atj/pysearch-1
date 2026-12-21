@@ -29,14 +29,30 @@ pub const INPUTS: &[Input] = &[Input {
     max_uses: 255,
 }];
 
+/// Matcher strategy and pruning configuration.
+pub struct MatcherConfig;
+
+impl MatcherConfig {
+    /// `match_one(i, o)` accepts only `o == GOAL[i]`; enables out0 hash probing
+    /// and binary-only leaf pruning.
+    pub const EXACT_GOAL: bool = true;
+
+    /// Check leaf candidates output-by-output instead of materializing all outputs.
+    /// Keep `true` for early rejection; `false` calls `match_all` directly.
+    pub const MATCH_1BY1: bool = true;
+
+    /// Max expressions per `output[0]` bucket (`None` disables CPU/GPU bucketing).
+    /// Pruned via `match_one(0, _)`; enables out0 hashing when `EXACT_GOAL` is set.
+    pub const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
+
+    /// Highest length using `output_has_conflict` pruning on CPU/GPU (`0` disables).
+    pub const MAX_CONFLICT_LENGTH: usize = MAX_LENGTH.saturating_sub(4);
+}
+
+/// CPU matcher; methods can read `GOAL` and `INPUTS` from `src/params.rs`.
 pub struct Matcher {}
 
 impl Match for Matcher {
-    // Set to `false` if `match_one(i, o)` can accept values != `GOAL[i]`.
-    // const EXACT_GOAL: bool = false;
-    // const MATCH_1BY1: bool = true;
-    // const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
-
     fn new() -> Self {
         Self {}
     }
@@ -48,7 +64,8 @@ impl Match for Matcher {
     }
 }
 
-/// GPU counterpart to `Matcher`.
+/// GPU matcher. Methods receive `goal` and 2D row-major `inputs`; `match_all`
+/// creates a fresh matcher, checks all outputs, and calls `match_final`.
 #[cfg(feature = "gpu")]
 #[derive(CubeType)]
 pub struct GpuMatcher {}
@@ -60,35 +77,55 @@ impl GpuMatcher {
         GpuMatcher {}
     }
 
-    pub fn match_one(&mut self, index: usize, output: Num, goal: &[Num], _inputs: &[Num]) -> bool {
+    pub fn match_one(
+        &mut self,
+        index: usize,
+        output: Num,
+        goal: &[Num],
+        _inputs: &Tensor<Num>,
+    ) -> bool {
         output == goal[index]
     }
 
-    pub fn match_all(&mut self, output: &mut Array<Num>, goal: &[Num], inputs: &[Num]) -> bool {
+    pub fn match_all(
+        output: &mut Array<Num>,
+        goal: &[Num],
+        inputs: &Tensor<Num>,
+        has_left: bool,
+        op_idx: u8,
+        el_meta: u32,
+        er_meta: u32,
+        el_vc: u64,
+        er_vc: u64,
+    ) -> bool {
+        let mut matcher = GpuMatcher::new();
         let mut ok = true;
         if comptime!(crate::gpu::UNROLL_GOAL_ARRAYS) {
             #[unroll]
             for d in 0usize..comptime!(GOAL.len()) {
-                if ok && !self.match_one(d, output[d], goal, inputs) {
+                if ok && !matcher.match_one(d, output[d], goal, inputs) {
                     ok = false;
                 }
             }
         } else {
             let mut d = 0usize;
             while ok && d < comptime!(GOAL.len()) {
-                if !self.match_one(d, output[d], goal, inputs) {
+                if !matcher.match_one(d, output[d], goal, inputs) {
                     ok = false;
                 }
                 d += 1usize;
             }
         }
+        if ok {
+            ok = matcher.match_final(
+                has_left, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
+            );
+        }
         ok
     }
 
     pub fn output_has_conflict(&mut self, output: &mut Array<Num>, goal: &[Num]) -> bool {
-        // GPU port of the default `Match::output_has_conflict`: conflict when
-        // two dims produce the same output value but have different goals.
-        // Pairwise scan; early-exits on the first conflicting pair.
+        // Conflict when two dims have equal output but different goals.
         let mut conflict = false;
         let mut i = 0usize;
         while i < comptime!(GOAL.len()) && !conflict {
@@ -115,28 +152,31 @@ impl GpuMatcher {
         _el_vc: u64,
         _er_vc: u64,
         _goal: &[Num],
-        _inputs: &[Num],
+        _inputs: &Tensor<Num>,
     ) -> bool {
         true
     }
 }
 
-// Problem/search configuration shared by all matchers. Matcher-dependent
-// strategy/pruning constants (`EXACT_GOAL`, `MATCH_1BY1`, `MAX_BUCKET_SIZE`,
-// `MAX_CONFLICT_LENGTH`) live on the `Match` trait; constants here are `pub`
-// so sibling modules can import them.
+/// Target output vector.
 pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
 pub const MAX_LENGTH: usize = 14;
 /// Recommended: `MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU
 pub const MAX_CACHE_LENGTH: usize = 9;
-/// Highest frontier level deduplicated at flush entry (0 disables).
+/// Highest GPU frontier level deduplicated at flush entry (0 disables).
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub const FRONTIER_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
-/// Highest target length pruned against the global cached-output hash (0 disables).
-pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
-/// Lowest GPU level handled by the fused tail. The fused tail only covers
-/// the last two levels (`MAX_LENGTH - 3` and `MAX_LENGTH - 2`); values above
-/// `MAX_LENGTH - 2` disable it. Disabled by default below `MAX_LENGTH = 4`.
+/// Highest target length pruned by the global cached-output hash (`0` disables).
+/// Defaults to `MAX_LENGTH - 2` on CPU and `MAX_LENGTH - 3` with GPU compiled.
+pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = if cfg!(feature = "gpu") {
+    MAX_LENGTH.saturating_sub(3)
+} else {
+    MAX_LENGTH.saturating_sub(2)
+};
+/// Lowest GPU level handled by the fused tail (`MAX_LENGTH - 2` for the last
+/// level, `MAX_LENGTH - 3` for both frames; above `MAX_LENGTH - 2` disables).
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub const MIN_FUSED_LVL: usize = if MAX_LENGTH >= 4 {
     MAX_LENGTH - 2
 } else {

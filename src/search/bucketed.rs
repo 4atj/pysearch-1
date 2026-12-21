@@ -107,7 +107,7 @@ pub fn build_cache_indices(cache: &Cache, need_hash: bool) -> Vec<CacheLevelInde
 }
 
 // -----------------------------------------------------------------------------
-// BUCKETED EXPR LOGIC (Used when Matcher::MAX_BUCKET_SIZE is Some(_))
+// BUCKETED EXPR LOGIC (Used when MatcherConfig::MAX_BUCKET_SIZE is Some(_))
 // -----------------------------------------------------------------------------
 
 fn save_bucket(
@@ -134,14 +134,17 @@ fn save_bucket(
         }
     }
 
-    if !Matcher::MATCH_1BY1 && is_leaf_expr(bucket[0].op_idx, n) {
+    if !MatcherConfig::MATCH_1BY1 && is_leaf_expr(bucket[0].op_idx, n) {
         bucket.clear();
         return;
     }
 
-    if n <= MAX_LENGTH - 3 {
+    let check_conflict =
+        n <= MatcherConfig::MAX_CONFLICT_LENGTH && n <= MAX_CACHE_LENGTH && !HAS_UNLIMITED_VAR;
+    let check_hash = n <= GLOBAL_HASH_DEDUPE_MAX_LVL;
+    if check_conflict || check_hash {
         bucket.retain(|expr| {
-            if n <= Matcher::MAX_CONFLICT_LENGTH && n <= MAX_CACHE_LENGTH && !HAS_UNLIMITED_VAR {
+            if check_conflict {
                 let cant_use_more_vars = expr
                     .var_count
                     .iter()
@@ -151,9 +154,14 @@ fn save_bucket(
                     return false;
                 }
             }
-            hashset_cache
-                .get::<NonNullExpr>(&expr.into())
-                .is_none_or(|e| e.as_ref().prec() < expr.prec())
+            if check_hash
+                && hashset_cache
+                    .get::<NonNullExpr>(&expr.into())
+                    .is_some_and(|e| e.as_ref().prec() >= expr.prec())
+            {
+                return false;
+            }
+            true
         });
         if bucket.is_empty() {
             return;
@@ -240,7 +248,7 @@ fn find_binary_operators_bucketed_leaf<Op: BinaryOpSpec, const IS_BWD: bool>(
                 (e_outer, e_inner)
             };
             if can_apply_bin::<Op>(el, er) {
-                if const { Matcher::MATCH_1BY1 } {
+                if const { MatcherConfig::MATCH_1BY1 } {
                     if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
                         println!("{el}{op_idx}{er}");
                     }
@@ -345,7 +353,7 @@ fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
     check_match: bool,
 ) {
     let op_def = const { BinaryOp::of::<Op>() };
-    let max_bucket_size = Matcher::MAX_BUCKET_SIZE.unwrap();
+    let max_bucket_size = MatcherConfig::MAX_BUCKET_SIZE.unwrap();
     for el in bucket_left {
         for er in bucket_right {
             if el.is_literal() && er.is_literal() {
@@ -416,7 +424,7 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
     };
 
     let is_leaf = is_leaf_expr(op_idx, n);
-    let check_match = Matcher::MATCH_1BY1 && is_leaf;
+    let check_match = MatcherConfig::MATCH_1BY1 && is_leaf;
 
     if can_apply_left {
         if let Some(new_out0) = apply_bin_::<Op>(out0, out0_other) {
@@ -486,7 +494,7 @@ macro_rules! gen_bucketed_bin {
             }
 
             // 1. Exact-goal leaf pass: O(1) hash probe / sorted range slice
-            if const { Matcher::EXACT_GOAL } {
+            if const { MatcherConfig::EXACT_GOAL } {
                 $(
                     if const { <$Op as BinaryOpSpec>::NAME.len() == OP_LEN } {
                         let op_idx = OP_BINARY_INDEX_TABLE[$idx];
@@ -524,7 +532,7 @@ macro_rules! gen_bucketed_bin {
             }
 
             // 2. Non-leaf (or non-exact matcher) pass
-            let mut has_nonleaf = !Matcher::EXACT_GOAL;
+            let mut has_nonleaf = !MatcherConfig::EXACT_GOAL;
             if !has_nonleaf {
                 $(
                     if const { <$Op as BinaryOpSpec>::NAME.len() == OP_LEN } {
@@ -540,7 +548,7 @@ macro_rules! gen_bucketed_bin {
                     $(
                         if const { <$Op as BinaryOpSpec>::NAME.len() == OP_LEN } {
                             let op_idx = OP_BINARY_INDEX_TABLE[$idx];
-                            if !Matcher::EXACT_GOAL || !is_leaf_expr(op_idx, n) {
+                            if !MatcherConfig::EXACT_GOAL || !is_leaf_expr(op_idx, n) {
                                 visit_bucketed_nonleaf_binary_op::<BI_DIRECTIONAL, $Op>(
                                     cn,
                                     cache,
@@ -669,7 +677,7 @@ fn visit_bucketed_unary_op<Op: UnaryOpSpec>(
     new_bucket: &mut Vec<Expr>,
     op_idx: OpIndex,
 ) {
-    if const { Matcher::EXACT_GOAL && !GOAL_IS_BINARY && Op::IS_BINARY_ONLY }
+    if const { MatcherConfig::EXACT_GOAL && !GOAL_IS_BINARY && Op::IS_BINARY_ONLY }
         && is_leaf_expr(op_idx, n)
     {
         return;
@@ -677,7 +685,7 @@ fn visit_bucketed_unary_op<Op: UnaryOpSpec>(
 
     let new_out0 = apply_unary_::<Op>(out0);
     let is_leaf = is_leaf_expr(op_idx, n);
-    let check_match = Matcher::MATCH_1BY1 && is_leaf;
+    let check_match = MatcherConfig::MATCH_1BY1 && is_leaf;
 
     if !is_leaf || Matcher::new().match_one(0, new_out0) {
         let op_def = const { UnaryOp::of::<Op>() };

@@ -7,9 +7,8 @@ use super::super::ops::*;
 use super::dispatch::*;
 use super::helpers::*;
 use super::unary::dispatch_preleaf_unary;
-use crate::matcher::Match as _;
 use crate::operator::OP_BINARY_INDEX_TABLE;
-use crate::params::{Matcher, Num, BINARY_OPERATORS, BINARY_OP_META};
+use crate::params::{MatcherConfig, Num, BINARY_OPERATORS, BINARY_OP_META};
 
 #[cube]
 pub(super) fn leaf_fast_dir(
@@ -41,7 +40,7 @@ pub(super) fn leaf_fast_dir(
     inner_num_buckets: usize,
     inner_out0_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -181,19 +180,20 @@ pub(super) fn bucket_scan_eval_op(
     inner_vc_buf: &[u64],
     inner_global_id_base: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
     match_count: &[Atomic<u32>],
 ) {
     let mut skip_tile = false;
-    if comptime!(Matcher::EXACT_GOAL && !HAS_ERR) {
+    if comptime!(MatcherConfig::EXACT_GOAL && !HAS_ERR) {
         skip_tile = op_tile_can_skip(op_pos, is_bwd, outer_out0, goal0, b_min, b_max);
     }
     if !skip_tile {
-        if comptime!(Matcher::EXACT_GOAL && !HAS_ERR && BINARY_OP_META[op_pos].has_tile_early_break)
-            && !is_bwd
+        if comptime!(
+            MatcherConfig::EXACT_GOAL && !HAS_ERR && BINARY_OP_META[op_pos].has_tile_early_break
+        ) && !is_bwd
         {
             let mut bi = 0usize;
             while bi < tile_len {
@@ -302,7 +302,7 @@ pub(super) fn flat_leaf_eval_op(
     cache_out_dims: &[Num],
     outer_dims: &[Num],
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -328,10 +328,9 @@ pub(super) fn flat_leaf_eval_op(
         inner_count
     };
     let ri = if is_backward { outer_idx } else { j };
-    // Reject on the dimension tile before structural applicability/final
-    // matcher state, matching the leaf-bucket fast path.
+    // Reject on the dimension tile before structural/matcher state.
     let mut dims_ok = false;
-    if comptime!(Matcher::MATCH_1BY1) {
+    if comptime!(MatcherConfig::MATCH_1BY1) {
         if r0.ok {
             dims_ok = bin_tail_dims_match_early(
                 op_pos,
@@ -367,7 +366,7 @@ pub(super) fn flat_leaf_eval_op(
             let el_vc = if is_backward { inner_vc } else { outer_vc };
             let er_vc = if is_backward { outer_vc } else { inner_vc };
             let mut ok_tail = false;
-            if comptime!(Matcher::MATCH_1BY1) {
+            if comptime!(MatcherConfig::MATCH_1BY1) {
                 ok_tail = bin_tail_final_match(
                     false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
                 );
@@ -462,7 +461,7 @@ pub(super) fn preleaf_unary_op_dir(
     cache_out_dims: &[Num],
     l_dims: &[Num],
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -488,7 +487,7 @@ pub(super) fn preleaf_unary_op_dir(
             let rs = if is_bwd { l_stride } else { r_count };
             let ri = if is_bwd { i } else { j };
             let mut dims_ok = false;
-            if comptime!(Matcher::MATCH_1BY1) {
+            if comptime!(MatcherConfig::MATCH_1BY1) {
                 dims_ok = bin_tail_dims_match_early(
                     op_pos,
                     false,
@@ -516,7 +515,7 @@ pub(super) fn preleaf_unary_op_dir(
                 let el_vc = if is_bwd { r_vc } else { l_vc };
                 let er_vc = if is_bwd { l_vc } else { r_vc };
                 let mut ok = false;
-                if comptime!(Matcher::MATCH_1BY1) {
+                if comptime!(MatcherConfig::MATCH_1BY1) {
                     ok = bin_tail_final_match(
                         false, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
                     );

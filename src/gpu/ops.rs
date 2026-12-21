@@ -3,10 +3,10 @@
 use cubecl::prelude::*;
 
 use crate::{
-    matcher::Match as _,
     operator::{UnaryOp, HASH_GAMMA, MIN_BINARY_OP_LEN},
     params::{
-        Matcher, Num, BINARY_OPERATORS, ERROR_VALUE, GOAL, INPUTS, MAX_LENGTH, UNARY_OPERATORS,
+        MatcherConfig, Num, BINARY_OPERATORS, ERROR_VALUE, GOAL, INPUTS, MAX_LENGTH,
+        UNARY_OPERATORS,
     },
 };
 
@@ -67,8 +67,8 @@ const fn has_unlimited_var() -> bool {
 
 pub const BLOCK_SIZE: usize = 64;
 const _: () = assert!(BLOCK_SIZE >= 32 && BLOCK_SIZE <= 1024 && BLOCK_SIZE.is_power_of_two());
-pub const GPU_BUCKETING: bool = Matcher::MAX_BUCKET_SIZE.is_some();
-pub const MAX_SCAN_BKT_LEN: usize = match Matcher::MAX_BUCKET_SIZE {
+pub const GPU_BUCKETING: bool = MatcherConfig::MAX_BUCKET_SIZE.is_some();
+pub const MAX_SCAN_BKT_LEN: usize = match MatcherConfig::MAX_BUCKET_SIZE {
     Some(n) => n,
     None => 0,
 };
@@ -136,46 +136,26 @@ pub const FRONTIER_ID_BIT: u32 = 0x8000_0000;
 // item; multi-variable problems keep the var_counts buffers.
 pub const META_VC_SHIFT: u32 = 24;
 pub const SINGLE_VAR: bool = NUM_INPUTS == 1;
-// Meta bits holding the operator index and precedence. The frontier
-// dedupe key masks both out (see kernels/dedupe.rs): in this tree the
-// only device use of `meta_op_idx` is the parens test
-// `op_idx < OP_INDEX_PARENS.raw()` in unary.rs, and parens items are
-// exactly the prec-15 frontier items (binary prec <= 13, unary prec =
-// 12). Dedupe keeps the highest-precedence representative for each key,
-// so the kept prec bits still decide that parens test.
+// Dedupe ignores op_idx/prec; kept prec still resolves the parens gate.
 pub const META_OP_MASK: u32 = 0xFFu32 << META_OP_SHIFT;
 pub const META_PREC_MASK: u32 = 0xFFu32;
 pub const META_DEDUPE_KEY_MASK: u32 = !(META_OP_MASK | META_PREC_MASK);
 
-// Within-frontier flush dedupe (see kernels/dedupe.rs): levels
-// <= FRONTIER_DEDUPE_MAX_LVL with at least DEDUPE_MIN_COUNT items are
-// deduped at flush entry. Larger batches are processed in slices of
-// DEDUPE_SLICE_ITEMS items (fresh mark table per slice); survivors are
-// compacted within a slice in chunks of DEDUPE_CHUNK_ITEMS items through
-// fixed-size scratch sized in `ensure_dedupe_scratch`.
+// Flush dedupe applies at levels <= FRONTIER_DEDUPE_MAX_LVL for count >= DEDUPE_MIN_COUNT.
 pub const DEDUPE_MIN_COUNT: usize = 16_384;
 pub const DEDUPE_SLICE_ITEMS: usize = 16_777_216; // 2^24
 pub const DEDUPE_CHUNK_ITEMS: usize = 262_144;
 pub const DEDUPE_HASH_META_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 pub const DEDUPE_HASH_VC_MIX: u64 = 0xc2b2_ae3d_27d4_eb4f;
-// Sentinel slot index for items whose mark probe was exhausted (kept
-// unconditionally, matching the safe baseline direction).
+// Sentinel slot: probe exhausted (kept unconditionally).
 pub const DEDUPE_NO_SLOT: u32 = u32::MAX;
-// Sentinel slot index for items outranked by an exact-key owner during
-// marking (dropped without a second random table lookup in compaction).
+// Sentinel slot: outranked by an exact-key owner (dropped directly).
 pub const DEDUPE_DROP: u32 = u32::MAX - 1;
-// The dedupe mark table is sized next_pow2(items) (1x load-factor scaling),
-// so its load factor stays below 1. Slots are 4B u32 (owner index + 1); the
-// 2^26-slot cap (256 MiB) bounds the grow-only buffer for sliced batches.
-// Exactness does not depend on table size: every hit is fully verified, and
-// probe exhaustion defaults to keep=1 (baseline behaviour). This is a
-// different table from the leaf_fast out0 hash below (load <= 1/8).
+// Mark table: next_pow2(items) slots of owner_idx + 1, capped at 2^26 (256 MiB).
+// Hits are verified; distinct from the leaf_fast out0 hash below.
 pub const DEDUPE_TABLE_MAX_SLOTS: usize = 1 << 26;
 
-/// Effective mark-table length for `items` deduped items (a whole
-/// in-band batch, one slice, or the whole-count buffer sizing):
-/// next_pow2(items) (floor 1024), hard-capped at
-/// DEDUPE_TABLE_MAX_SLOTS. Both pow2, so the mask trick still holds.
+/// Mark-table length: next_pow2(max(items, 1024)), capped at `DEDUPE_TABLE_MAX_SLOTS`.
 #[inline(always)]
 pub fn dedupe_table_len_for(items: usize) -> usize {
     items

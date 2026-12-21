@@ -10,13 +10,13 @@ use cubecl::server::Handle;
 
 use crate::{
     expr::Expr,
-    matcher::Match as _,
+    matcher::{inputs_buffer, Match as _},
     operator::{
         UnaryOp, MAX_BINARY_OP_LEN, MIN_BINARY_OP_LEN, OP_BINARY_INDEX_TABLE, OP_INDEX_PARENS,
         OP_UNARY_INDEX_TABLE,
     },
     params::{
-        Matcher, Num, BINARY_OPERATORS, BINARY_OP_META, ERROR_VALUE, GOAL, INPUTS,
+        Matcher, MatcherConfig, Num, BINARY_OPERATORS, BINARY_OP_META, ERROR_VALUE, GOAL, INPUTS,
         MAX_CACHE_LENGTH, MAX_LENGTH, MIN_FUSED_LVL, UNARY_OPERATORS, UNARY_OP_META,
     },
     search::{Cache, HashSetCache},
@@ -184,11 +184,7 @@ pub struct GpuSearchContext {
     d_matches: Handle,
     d_match_count: Handle,
     d_cand_count: Handle,
-    // Within-frontier dedupe scratch, allocated lazily (grow-only) by
-    // `ensure_dedupe_scratch`: mark table (owner_idx+1 slots, 0 = empty),
-    // one key-slot index per item (DEDUPE_NO_SLOT if unclaimed) consumed
-    // during compaction, fixed-size compaction chunk buffers, and the
-    // single-word survivor counter read back per chunk.
+    // Dedupe scratch: mark table, per-item key slots, chunk buffers, and counter.
     dedupe_enabled: bool,
     d_dedupe_table: Handle,
     dedupe_table_len: usize,
@@ -378,9 +374,7 @@ impl GpuSearchContext {
             .min((u32::MAX as u64).saturating_sub(1));
 
         let max_buf_per_item = per_item_out_dims.max(std::mem::size_of::<u64>() as u64);
-        // Keep the largest per-level buffer (out_dims) inside the 32-bit
-        // address range: buffers above u32::MAX bytes need 64-bit
-        // addressing, which the frontier probe/bind path does not accept.
+        // Keep the largest per-level buffer (out_dims) inside the 32-bit address range.
         let max_cap_per_lvl = (max_single_buf_bytes / max_buf_per_item)
             .min((u32::MAX as u64) / max_buf_per_item)
             .min((u32::MAX as u64) / 2)
@@ -577,8 +571,7 @@ impl GpuSearchContext {
         let dev_max = client_props.memory.max_memory().filter(|&m| m > 0);
         let max_page_size = client_props.memory.max_page_size;
         let max_page_limit = if max_page_size > 0 {
-            // Leave headroom below the pool's single-allocation page limit:
-            // allocating exactly at the limit can fail bind/probe on CUDA.
+            // Leave headroom below the single-allocation page limit (CUDA probe/bind).
             max_page_size.saturating_sub(max_page_size / 8)
         } else {
             u64::MAX
@@ -617,7 +610,7 @@ impl GpuSearchContext {
 
         let max_single_buf_bytes = target_vram_budget.min(max_page_limit);
 
-        let goal_is_binary = !Matcher::EXACT_GOAL
+        let goal_is_binary = !MatcherConfig::EXACT_GOAL
             || GOAL
                 .iter()
                 .all(|&g| g == 0 || g == 1 || ERROR_VALUE == Some(g));
@@ -641,7 +634,7 @@ impl GpuSearchContext {
                         MODE_NONLEAF | MODE_NONLEAF_PRELEAF => !is_leaf,
                         MODE_LEAF_PRELEAF | MODE_LEAF_MAX => {
                             GPU_BUCKETING
-                                && Matcher::EXACT_GOAL
+                                && MatcherConfig::EXACT_GOAL
                                 && is_leaf
                                 && meta.supports_hash_probe
                                 && (goal_is_binary || !meta.is_binary_only)
@@ -650,7 +643,7 @@ impl GpuSearchContext {
                             is_leaf
                                 && (goal_is_binary || !meta.is_binary_only)
                                 && (!GPU_BUCKETING
-                                    || !Matcher::EXACT_GOAL
+                                    || !MatcherConfig::EXACT_GOAL
                                     || HAS_ERR
                                     || !meta.always_solves_out0)
                         }
@@ -685,11 +678,7 @@ impl GpuSearchContext {
             .unwrap_or(true);
 
         let d_goal = client.create_from_slice(Num::as_bytes(GOAL));
-        let flat_inputs: Vec<Num> = INPUTS
-            .iter()
-            .flat_map(|inp| inp.vec.iter().copied())
-            .collect();
-        let d_inputs = client.create_from_slice(Num::as_bytes(&flat_inputs));
+        let d_inputs = client.create_from_slice(Num::as_bytes(inputs_buffer()));
         let dummy_num = client.empty(std::mem::size_of::<Num>());
         let trace_bases = vec![0u32; MAX_GPU_LEVELS];
         let mut local_trace_bases = vec![0u32; MAX_GPU_LEVELS];
@@ -744,9 +733,7 @@ impl GpuSearchContext {
 
         let first_lvl = MAX_CACHE_LENGTH + 1;
         let end_lvl = MAX_LENGTH.saturating_sub(1);
-        // Keep resident frontier slots through end_lvl - 1: root unary and
-        // parens results at fused levels still use them before flushing, while
-        // fused binary/unary/parens emissions from lower levels bypass them.
+        // Keep resident frontier slots through end_lvl - 1 for fused root unary/parens.
         let n_lvls = end_lvl.saturating_sub(first_lvl);
         if n_lvls > 0 {
             let static_reserved = ctx.reserved_vram_bytes();
@@ -801,9 +788,7 @@ impl GpuSearchContext {
                         last_err = e;
                         ctx.release_frontiers();
                         let is_vram_ceiling = last_err.contains("safety ceiling");
-                        // Planner caps single buffers to the device page size,
-                        // so a probe failure here means aggregate pressure, not
-                        // an oversized buffer: shrink the budget, not buf_limit.
+                        // Probe failure means aggregate pressure: shrink budget, not buf_limit.
                         let is_probe = last_err.starts_with("Failed to bind/probe");
                         avail_budget = avail_budget * 85 / 100;
                         if !is_vram_ceiling && !is_probe && buf_limit > 128 * 1024 * 1024 {
@@ -860,6 +845,18 @@ impl GpuSearchContext {
     #[inline]
     unsafe fn buf<T: CubeElement>(h: &Handle) -> BufferArg {
         BufferArg::from_raw_parts(h.clone(), h.size() as usize / std::mem::size_of::<T>())
+    }
+
+    #[inline]
+    fn inputs_tensor(&self) -> TensorArg {
+        // Row-major [NUM_INPUTS, GOAL_LEN] buffer from `matcher::inputs_buffer()`.
+        unsafe {
+            TensorArg::from_raw_parts(
+                self.d_inputs.clone(),
+                [GOAL_LEN, 1].into(),
+                [NUM_INPUTS, GOAL_LEN].into(),
+            )
+        }
     }
 
     #[inline]

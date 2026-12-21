@@ -12,7 +12,6 @@ mod params;
 use expr::Expr;
 #[cfg(feature = "gpu")]
 use gpu::{check_gpu_supported, GpuSearchContext};
-use matcher::Match as _;
 use operator::MIN_BINARY_OP_LEN;
 use params::*;
 #[cfg(feature = "gpu")]
@@ -37,23 +36,23 @@ fn validate_input() {
         "MIN_MULTITHREAD_LENGTH must be at least 1"
     );
 
-    if Matcher::EXACT_GOAL && !Matcher::MATCH_1BY1 {
+    if MatcherConfig::EXACT_GOAL && !MatcherConfig::MATCH_1BY1 {
         eprintln!(
-            "Warning: Matcher::EXACT_GOAL is true while Matcher::MATCH_1BY1 is false. \
+            "Warning: MatcherConfig::EXACT_GOAL is true while MatcherConfig::MATCH_1BY1 is false. \
              Exact-goal matching checks element-by-element equality and rejects early; \
-             consider setting `const MATCH_1BY1: bool = true;`."
+             consider setting `MatcherConfig::MATCH_1BY1` to `true`."
         );
     }
-    if Matcher::EXACT_GOAL && Matcher::MAX_BUCKET_SIZE.is_none() {
+    if MatcherConfig::EXACT_GOAL && MatcherConfig::MAX_BUCKET_SIZE.is_none() {
         eprintln!(
-            "Warning: Matcher::EXACT_GOAL is true while Matcher::MAX_BUCKET_SIZE is None. \
+            "Warning: MatcherConfig::EXACT_GOAL is true while MatcherConfig::MAX_BUCKET_SIZE is None. \
              This disables both `output[0]` bucketing/pruning for goal matching (CPU bucket DFS, \
              sorted range/tile skipping) and O(1) `out0` hash lookup on CPU and GPU; \
-             consider setting `const MAX_BUCKET_SIZE: Option<usize> = Some(1024);`."
+             consider setting `MatcherConfig::MAX_BUCKET_SIZE` to `Some(1024)`."
         );
     }
 
-    if let Some(size) = Matcher::MAX_BUCKET_SIZE {
+    if let Some(size) = MatcherConfig::MAX_BUCKET_SIZE {
         assert!(
             size >= 32,
             "Bucket size is too small; it should be at least 32"

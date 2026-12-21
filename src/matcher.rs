@@ -1,60 +1,34 @@
-use crate::params::{Num, GOAL, MAX_LENGTH};
+use crate::params::{Num, GOAL, INPUTS};
 use crate::{
     expr::Expr,
     operator::{BinaryOp, OpIndex, UnaryOp},
     vec::Vector,
 };
+use std::sync::OnceLock;
 
-/// The Match trait provides default implementation for a simple matcher.
-/// A custom matcher in params.rs can override any constants or methods.
+/// Row-major `INPUTS` backing buffer for the GPU 2D inputs tensor upload.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub fn inputs_buffer() -> &'static [Num] {
+    static INPUTS_BUFFER: OnceLock<Vec<Num>> = OnceLock::new();
+    INPUTS_BUFFER.get_or_init(|| {
+        INPUTS
+            .iter()
+            .flat_map(|input| input.vec.iter().copied())
+            .collect()
+    })
+}
+
+/// Default matcher trait. Custom matchers in `params.rs` can override any method;
+/// CPU matchers read global `GOAL`/`INPUTS`, and configuration lives in `MatcherConfig`.
 pub trait Match: Sized {
-    /// Set to `true` (default) when `match_one(i, o)` only accepts `o == GOAL[i]`.
-    /// Enables algebraic `out0` hash probing and `IS_BINARY_ONLY` leaf pruning.
-    /// Set to `false` when using a custom matcher (and implement `GpuMatcher`
-    /// in `src/params.rs` if using GPU acceleration).
-    const EXACT_GOAL: bool = true;
-
-    /// Evaluate leaf candidates one output at a time, short-circuiting on the
-    /// first output that fails `match_one`, instead of materializing the whole
-    /// output `Vector` (and `Expr`) first.
-    ///
-    /// Keep it `true` (default) when `match_one` usually rejects early since the
-    /// saved vector/expr construction dominates at the leaves.
-    ///
-    /// Set it to `false` when `match_one` rarely rejects early; then the
-    /// per-output loop just adds overhead and the full `match_all` path is
-    /// cheaper.
-    const MATCH_1BY1: bool = true;
-
-    /// Maximum number of expressions allowed in a bucket, or `None` to disable
-    /// `output[0]` bucketing on both CPU and GPU.
-    ///
-    /// When `Some(n)`, cached expressions are grouped by `output[0]` and each
-    /// leaf bucket is pruned when `match_one(0, _)` is `false` (even when
-    /// `MATCH_1BY1` is `false`, so `match_one(0, _)` must be consistent with
-    /// `match_all`). When `EXACT_GOAL` is `true`, this also enables O(1) `out0`
-    /// hash probing.
-    ///
-    /// Set it to `None` when `match_one(0, _)` is rarely `false` (and `EXACT_GOAL`
-    /// is `false`); then sorting/bucketing only adds overhead, so both CPU
-    /// (`single.rs`) and GPU (`k_bin_leaf_flat`) scan expressions without buckets.
-    const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
-
-    /// Highest length at which `output_has_conflict` prunes (0 disables).
-    /// The default GPU check is O(GOAL.len()^2) per emission, and high
-    /// frontier levels emit many candidates, so stop a few levels below
-    /// `MAX_LENGTH`.
-    const MAX_CONFLICT_LENGTH: usize = MAX_LENGTH.saturating_sub(4);
-
     fn new() -> Self;
 
     fn match_one(&mut self, index: usize, output: Num) -> bool {
         output == GOAL[index]
     }
 
-    /// Called after `match_one` returns `true` for all outputs.
-    /// If using GPU acceleration, also implement `GpuMatcher::match_final` and
-    /// `GpuMatcher::output_has_conflict` in `src/params.rs`.
+    /// Called after all outputs match. GPU matchers should also implement
+    /// `GpuMatcher::match_final` and `GpuMatcher::output_has_conflict`.
     fn match_final(self, _el: Option<&Expr>, _er: &Expr, _op: OpIndex) -> bool {
         true
     }
@@ -72,8 +46,7 @@ pub trait Match: Sized {
             )
     }
 
-    /// Match a binary candidate one output at a time (see [`Self::MATCH_1BY1`]).
-    /// Returns `true` when the candidate matches.
+    /// Match a binary candidate output-by-output.
     fn match_binary_1by1(el: &Expr, er: &Expr, op_idx: OpIndex, op: &BinaryOp) -> bool {
         let mut matcher = Self::new();
         el.output
@@ -87,8 +60,7 @@ pub trait Match: Sized {
             && matcher.match_final(Some(el), er, op_idx)
     }
 
-    /// Match a unary candidate one output at a time (see [`Self::MATCH_1BY1`]).
-    /// Returns `true` when the candidate matches.
+    /// Match a unary candidate output-by-output.
     fn match_unary_1by1(er: &Expr, op_idx: OpIndex, op: &UnaryOp) -> bool {
         let mut matcher = Self::new();
         er.output

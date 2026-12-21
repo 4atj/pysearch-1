@@ -11,17 +11,12 @@ use super::unary::*;
 use crate::operator::{OP_INDEX_PARENS, OP_UNARY_INDEX_TABLE};
 use crate::params::{Num, MAX_CACHE_LENGTH, MAX_LENGTH, MIN_FUSED_LVL, UNARY_OPERATORS};
 
-// Local trace cache for GPU levels MAX_CACHE_LENGTH+1..MAX_LENGTH: one
-// entry per level, TRACE_WORDS words each. Levels up to
-// MAX_CACHE_LENGTH live in the CPU cache and are not part of the trace chain.
+// Local trace cache for GPU levels MAX_CACHE_LENGTH+1..MAX_LENGTH (one entry per level).
 const LOCAL_TRACE_FIRST_LVL: usize = MAX_CACHE_LENGTH + 1;
 const LOCAL_TRACE_LEVELS: usize = MAX_LENGTH.saturating_sub(LOCAL_TRACE_FIRST_LVL);
 const LOCAL_TRACE_WORDS: usize = LOCAL_TRACE_LEVELS * TRACE_WORDS;
 
-// The fused tail has up to two local frame levels, MIN_FUSED_LVL..=
-// FUSED_FIRST_FRAME_LVL (when MIN_FUSED_LVL == FUSED_FIRST_FRAME_LVL) and
-// FUSED_FIRST_FRAME_LVL+1 == FUSED_LAST_FRAME_LVL. Levels from
-// FUSED_PRELEAF_LVL..=MAX_LENGTH are always terminal expansions.
+// Tail frames: MIN_FUSED_LVL..=FUSED_LAST_FRAME_LVL; FUSED_PRELEAF_LVL..=MAX_LENGTH are terminal.
 const FUSED_FIRST_FRAME_LVL: usize = MAX_LENGTH.saturating_sub(3);
 const FUSED_LAST_FRAME_LVL: usize = MAX_LENGTH.saturating_sub(2);
 const FUSED_PRELEAF_LVL: usize = MAX_LENGTH.saturating_sub(1);
@@ -112,7 +107,7 @@ fn fused_expand_leaf(
     inner_num_buckets: usize,
     inner_out0_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     traces: &[u32],
     bases: &[u32],
     matches: &mut [u32],
@@ -247,7 +242,7 @@ fn fused_expand_last_frame(
     c1_num_buckets: usize,
     c1_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     traces: &[u32],
     bases: &[u32],
     matches: &mut [u32],
@@ -349,7 +344,7 @@ macro_rules! gen_fused_unary_dispatch {
             c1_num_buckets: usize,
             c1_hash_mask: u32,
             goal: &[Num],
-            inputs: &[Num],
+            inputs: &Tensor<Num>,
             traces: &mut Array<u32>,
             bases: &[u32],
             matches: &mut [u32],
@@ -498,7 +493,7 @@ macro_rules! gen_fused_unary_dispatch {
             c2_num_buckets: usize,
             c2_hash_mask: u32,
             goal: &[Num],
-            inputs: &[Num],
+            inputs: &Tensor<Num>,
             global_traces: &[u32],
             global_bases: &[u32],
             traces: &mut Array<u32>,
@@ -715,7 +710,7 @@ fn fused_expand_first_frame(
     c2_num_buckets: usize,
     c2_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     traces: &mut Array<u32>,
     bases: &[u32],
     matches: &mut [u32],
@@ -760,8 +755,7 @@ fn fused_expand_first_frame(
         dir += 1u32;
     }
 
-    // Binary target FUSED_PRELEAF_LVL, op_len 1: nonleaf preleaf ops
-    // followed by a trailing unary to MAX_LENGTH.
+    // Binary target FUSED_PRELEAF_LVL, op_len 1: nonleaf + trailing unary to MAX_LENGTH.
     if comptime!(preleaf_nonleaf != 0u64) {
         let mut dir = 0u32;
         while dir < 2u32 {
@@ -928,8 +922,7 @@ fn fused_expand_first_frame(
         );
     }
 
-    // Parens target FUSED_PRELEAF_LVL: direct parens match at the preleaf
-    // level plus trailing unary completions at MAX_LENGTH.
+    // Parens target FUSED_PRELEAF_LVL: direct parens plus trailing unary to MAX_LENGTH.
     let p_op = comptime!(OP_INDEX_PARENS.raw());
     if gpu_can_use_required_vars(frame_vc, comptime!(FUSED_PRELEAF_LVL as u32))
         && meta_op_idx(frame_meta) < p_op
@@ -1046,7 +1039,7 @@ pub fn k_fused_bin_nonroot(
     c2_num_buckets: usize,
     c2_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     local_trace_bases: &[u32],
@@ -1337,7 +1330,7 @@ pub fn k_fused_bin_root(
     c2_num_buckets: usize,
     c2_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     local_trace_bases: &[u32],
     matches: &mut [u32],
     match_count: &[Atomic<u32>],
@@ -1584,7 +1577,7 @@ pub fn k_fused_unary(
     c2_num_buckets: usize,
     c2_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     local_trace_bases: &[u32],
@@ -1715,7 +1708,7 @@ pub fn k_fused_parens(
     c2_num_buckets: usize,
     c2_hash_mask: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     local_trace_bases: &[u32],

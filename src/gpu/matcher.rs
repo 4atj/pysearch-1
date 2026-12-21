@@ -4,13 +4,12 @@ use cubecl::prelude::*;
 
 use super::ops::{GOAL_LEN, GPU_BUCKETING};
 use crate::gpu::UNROLL_GOAL_ARRAYS;
-use crate::matcher::Match as _;
-use crate::params::{GpuMatcher, Matcher, Num};
+use crate::params::{GpuMatcher, MatcherConfig, Num};
 
 #[cube]
-pub(super) fn gpu_dim0_matches(val0: Num, goal: &[Num], inputs: &[Num]) -> bool {
+pub(super) fn gpu_dim0_matches(val0: Num, goal: &[Num], inputs: &Tensor<Num>) -> bool {
     let mut ok = true;
-    if comptime!(Matcher::EXACT_GOAL || GPU_BUCKETING) {
+    if comptime!(MatcherConfig::EXACT_GOAL || GPU_BUCKETING) {
         let mut m = GpuMatcher::new();
         ok = m.match_one(0usize, val0, goal, inputs);
     }
@@ -21,7 +20,7 @@ pub(super) fn gpu_dim0_matches(val0: Num, goal: &[Num], inputs: &[Num]) -> bool 
 pub(super) fn gpu_match_vec(
     out_buf: &mut Array<Num>,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     has_left: bool,
     op_idx: u8,
     el_meta: u32,
@@ -29,9 +28,9 @@ pub(super) fn gpu_match_vec(
     el_vc: u64,
     er_vc: u64,
 ) -> bool {
-    let mut m = GpuMatcher::new();
-    let mut ok = true;
-    if comptime!(Matcher::MATCH_1BY1) {
+    if comptime!(MatcherConfig::MATCH_1BY1) {
+        let mut m = GpuMatcher::new();
+        let mut ok = true;
         if comptime!(UNROLL_GOAL_ARRAYS) {
             #[unroll]
             for d in 0usize..comptime!(GOAL_LEN) {
@@ -48,13 +47,15 @@ pub(super) fn gpu_match_vec(
                 d += 1usize;
             }
         }
+        if ok {
+            ok = m.match_final(
+                has_left, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
+            );
+        }
+        ok
     } else {
-        ok = m.match_all(out_buf, goal, inputs);
+        GpuMatcher::match_all(
+            out_buf, goal, inputs, has_left, op_idx, el_meta, er_meta, el_vc, er_vc,
+        )
     }
-    if ok {
-        ok = m.match_final(
-            has_left, op_idx, el_meta, er_meta, el_vc, er_vc, goal, inputs,
-        );
-    }
-    ok
 }

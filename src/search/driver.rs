@@ -52,7 +52,7 @@ pub fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut Ha
         }
     }
 
-    let need_sort = Matcher::MAX_BUCKET_SIZE.is_some();
+    let need_sort = MatcherConfig::MAX_BUCKET_SIZE.is_some();
     let need_shrink = cn.len() < cn.capacity();
     if need_sort || need_shrink {
         for expr in &cn {
@@ -76,7 +76,7 @@ pub fn add_to_cache(mut cn: Vec<Expr>, cache: &mut Cache, hashset_cache: &mut Ha
     hashset_cache.shrink_to_fit();
 
     let mut out0_buckets = Vec::new();
-    if let Some(max_bucket_size) = Matcher::MAX_BUCKET_SIZE {
+    if let Some(max_bucket_size) = MatcherConfig::MAX_BUCKET_SIZE {
         if !cn.is_empty() {
             let mut start = 0;
             let mut last_val = cn[0].output[0];
@@ -110,8 +110,8 @@ pub fn find_expressions_multithread(
 
     let mut cn: Vec<Expr>;
 
-    if Matcher::MAX_BUCKET_SIZE.is_some() {
-        let cache_indices = build_cache_indices(cache, Matcher::EXACT_GOAL);
+    if MatcherConfig::MAX_BUCKET_SIZE.is_some() {
+        let cache_indices = build_cache_indices(cache, MatcherConfig::EXACT_GOAL);
         let cache_indices = &cache_indices;
         cn = (1..n.saturating_sub(MIN_BINARY_OP_LEN))
             .into_par_iter()
@@ -215,10 +215,10 @@ pub fn find_expressions(cache: &mut Cache, hashset_cache: &mut HashSetCache, n: 
 
     find_variables_and_literals(&mut cn, n);
 
-    if Matcher::MAX_BUCKET_SIZE.is_some() {
+    if MatcherConfig::MAX_BUCKET_SIZE.is_some() {
         let cache_indices = build_cache_indices(
             cache,
-            Matcher::EXACT_GOAL && (n > MAX_CACHE_LENGTH || n + 1 >= MAX_LENGTH),
+            MatcherConfig::EXACT_GOAL && (n > MAX_CACHE_LENGTH || n + 1 >= MAX_LENGTH),
         );
         for k in 1..n.saturating_sub(MIN_BINARY_OP_LEN) {
             for (bucket, out0) in iter_buckets(&cache[k]) {

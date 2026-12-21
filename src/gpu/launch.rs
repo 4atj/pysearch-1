@@ -97,7 +97,7 @@ impl GpuSearchContext {
                     inner.out0_hash_mask,
                     target_len as u32,
                     Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<Num>(&self.d_inputs),
+                    self.inputs_tensor(),
                     Self::buf::<u32>(&self.d_frontier_traces),
                     Self::buf::<u32>(&self.d_trace_bases),
                     Self::buf::<u32>(&self.d_matches),
@@ -156,7 +156,7 @@ impl GpuSearchContext {
                         bkts_per_y,
                         target_len as u32,
                         Self::buf::<Num>(&self.d_goal),
-                        Self::buf::<Num>(&self.d_inputs),
+                        self.inputs_tensor(),
                         Self::buf::<u32>(&self.d_frontier_traces),
                         Self::buf::<u32>(&self.d_trace_bases),
                         Self::buf::<u32>(&self.d_matches),
@@ -202,7 +202,7 @@ impl GpuSearchContext {
                         items_per_y,
                         target_len as u32,
                         Self::buf::<Num>(&self.d_goal),
-                        Self::buf::<Num>(&self.d_inputs),
+                        self.inputs_tensor(),
                         Self::buf::<u32>(&self.d_frontier_traces),
                         Self::buf::<u32>(&self.d_trace_bases),
                         Self::buf::<u32>(&self.d_matches),
@@ -291,7 +291,7 @@ impl GpuSearchContext {
                     right.global_id_base,
                     target_len as u32,
                     Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<Num>(&self.d_inputs),
+                    self.inputs_tensor(),
                     Self::buf::<u32>(&self.d_frontier_traces),
                     Self::buf::<u32>(&self.d_trace_bases),
                     Self::buf::<u32>(&self.d_matches),
@@ -400,7 +400,7 @@ impl GpuSearchContext {
                 c2.num_buckets,
                 c2.out0_hash_mask,
                 Self::buf::<Num>(&self.d_goal),
-                Self::buf::<Num>(&self.d_inputs),
+                self.inputs_tensor(),
                 Self::buf::<u32>(&self.d_frontier_traces),
                 Self::buf::<u32>(&self.d_trace_bases),
                 Self::buf::<u32>(&self.d_local_trace_bases),
@@ -496,7 +496,7 @@ impl GpuSearchContext {
                 c2.num_buckets,
                 c2.out0_hash_mask,
                 Self::buf::<Num>(&self.d_goal),
-                Self::buf::<Num>(&self.d_inputs),
+                self.inputs_tensor(),
                 Self::buf::<u32>(&self.d_local_trace_bases),
                 Self::buf::<u32>(&self.d_matches),
                 Self::buf::<u32>(&self.d_match_count),
@@ -583,7 +583,7 @@ impl GpuSearchContext {
                 c2.num_buckets,
                 c2.out0_hash_mask,
                 Self::buf::<Num>(&self.d_goal),
-                Self::buf::<Num>(&self.d_inputs),
+                self.inputs_tensor(),
                 Self::buf::<u32>(&self.d_frontier_traces),
                 Self::buf::<u32>(&self.d_trace_bases),
                 Self::buf::<u32>(&self.d_local_trace_bases),
@@ -672,7 +672,7 @@ impl GpuSearchContext {
                 c2.num_buckets,
                 c2.out0_hash_mask,
                 Self::buf::<Num>(&self.d_goal),
-                Self::buf::<Num>(&self.d_inputs),
+                self.inputs_tensor(),
                 Self::buf::<u32>(&self.d_frontier_traces),
                 Self::buf::<u32>(&self.d_trace_bases),
                 Self::buf::<u32>(&self.d_local_trace_bases),
@@ -989,7 +989,7 @@ impl GpuSearchContext {
                     right.global_id_base,
                     target_len as u32,
                     Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<Num>(&self.d_inputs),
+                    self.inputs_tensor(),
                     Self::buf::<Num>(&dst.out_dims),
                     Self::buf::<u32>(&dst.meta),
                     Self::buf::<u64>(&dst.var_counts),
@@ -1047,7 +1047,7 @@ impl GpuSearchContext {
                     s_gbase,
                     target_len as u32,
                     Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<Num>(&self.d_inputs),
+                    self.inputs_tensor(),
                     Self::buf::<u32>(&self.d_frontier_traces),
                     Self::buf::<u32>(&self.d_trace_bases),
                     Self::buf::<u32>(&self.d_matches),
@@ -1112,7 +1112,7 @@ impl GpuSearchContext {
                     s_gbase,
                     target_len as u32,
                     Self::buf::<Num>(&self.d_goal),
-                    Self::buf::<Num>(&self.d_inputs),
+                    self.inputs_tensor(),
                     Self::buf::<u32>(&self.d_frontier_traces),
                     Self::buf::<u32>(&self.d_trace_bases),
                     Self::buf::<u32>(&self.d_matches),
@@ -1205,7 +1205,7 @@ impl GpuSearchContext {
                         s_gbase,
                         target_len as u32,
                         Self::buf::<Num>(&self.d_goal),
-                        Self::buf::<Num>(&self.d_inputs),
+                        self.inputs_tensor(),
                         Self::buf::<Num>(&dst.out_dims),
                         Self::buf::<u32>(&dst.meta),
                         Self::buf::<u64>(&dst.var_counts),
@@ -1242,7 +1242,7 @@ impl GpuSearchContext {
                         s_gbase,
                         target_len as u32,
                         Self::buf::<Num>(&self.d_goal),
-                        Self::buf::<Num>(&self.d_inputs),
+                        self.inputs_tensor(),
                         Self::buf::<Num>(&dst.out_dims),
                         Self::buf::<u32>(&dst.meta),
                         Self::buf::<u64>(&dst.var_counts),
@@ -1338,13 +1338,7 @@ impl GpuSearchContext {
         true
     }
 
-    // Device-side within-frontier dedupe at flush entry. Marks exact
-    // semantic duplicates (output dims + masked meta + var_counts) in a
-    // device hash table, keeping each key's highest-precedence owner
-    // (CPU add_to_cache dominance), then compacts the survivors in
-    // place, chunk by chunk through fixed scratch, with one counter
-    // readback per chunk. Returns the new frontier count. No-op when
-    // disabled, below DEDUPE_MIN_COUNT items, or above FRONTIER_DEDUPE_MAX_LVL.
+    // Dedupe at flush entry, keeping each key's highest-precedence owner; returns new count.
     pub(super) fn dedupe_frontier_level(
         &mut self,
         lvl: usize,

@@ -6,9 +6,10 @@ use super::super::matcher::*;
 use super::super::ops::*;
 use super::dispatch::*;
 use super::helpers::*;
-use crate::matcher::Match as _;
 use crate::operator::{OP_BINARY_INDEX_TABLE, OP_INDEX_PARENS, OP_UNARY_INDEX_TABLE};
-use crate::params::{GpuMatcher, Matcher, Num, BINARY_OPERATORS, UNARY_OPERATORS, UNARY_OP_META};
+use crate::params::{
+    GpuMatcher, MatcherConfig, Num, BINARY_OPERATORS, UNARY_OPERATORS, UNARY_OP_META,
+};
 
 const UNARY_MODE_PARENS: usize = 0;
 const UNARY_MODE_ONE: usize = 1;
@@ -45,19 +46,19 @@ pub(super) fn check_unary_or_parens_leaf_match(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     final_op_idx: u8,
     er_meta: u32,
     er_vc: u64,
 ) -> bool {
     let mut ok = true;
     let mut m = GpuMatcher::new();
-    if comptime!(Matcher::EXACT_GOAL || Matcher::MATCH_1BY1 || GPU_BUCKETING) {
+    if comptime!(MatcherConfig::EXACT_GOAL || MatcherConfig::MATCH_1BY1 || GPU_BUCKETING) {
         ok = m.match_one(0usize, v0, goal, inputs);
     }
 
     if ok {
-        if comptime!(Matcher::MATCH_1BY1) {
+        if comptime!(MatcherConfig::MATCH_1BY1) {
             if comptime!(UNROLL_GOAL_DIMS) {
                 #[unroll]
                 for d in 1usize..comptime!(GOAL_LEN) {
@@ -172,7 +173,7 @@ fn check_unary_leaf_step2(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -257,7 +258,7 @@ fn check_unary_leaf_step1(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -364,7 +365,7 @@ fn preleaf_unary_tail_check(
     cache_out_dims: &[Num],
     l_dims: &[Num],
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -382,7 +383,7 @@ fn preleaf_unary_tail_check(
     let rs = if is_bwd { l_stride } else { r_count };
     let ri = if is_bwd { i } else { j };
     let mut dims_ok = false;
-    if comptime!(Matcher::MATCH_1BY1) {
+    if comptime!(MatcherConfig::MATCH_1BY1) {
         dims_ok = bin_tail_dims_match_early(
             op_pos,
             true,
@@ -406,7 +407,7 @@ fn preleaf_unary_tail_check(
     };
     if dims_ok {
         let mut ok = false;
-        if comptime!(Matcher::MATCH_1BY1) {
+        if comptime!(MatcherConfig::MATCH_1BY1) {
             ok = bin_tail_final_match(true, u_op_idx, 0u32, bin_meta, 0u64, bin_vc, goal, inputs);
         } else {
             ok = check_bin_tail_match(
@@ -496,7 +497,7 @@ fn unary_emit_op(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -625,7 +626,7 @@ pub(super) fn parens_unary_leaf_op(
     src_base: usize,
     src_stride: usize,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -708,7 +709,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -764,7 +765,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -824,7 +825,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             j: usize,
             cache_out_dims: &[Num],
             l_dims: &[Num],
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -890,7 +891,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             dst_dims: &mut [Num],
             dst_meta: &mut [u32],
             dst_vc: &mut [u64],
@@ -960,7 +961,7 @@ macro_rules! gen_gpu_unary_kernel_dispatchers {
             src_dims: &[Num],
             src_base: usize,
             src_stride: usize,
-            goal: &[Num], inputs: &[Num],
+            goal: &[Num], inputs: &Tensor<Num>,
             frontier_traces: &[u32],
             trace_bases: &[u32],
             matches: &mut [u32],
@@ -1031,7 +1032,7 @@ pub fn k_unary_leaf(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1103,7 +1104,7 @@ pub fn k_unary_emit(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
@@ -1191,7 +1192,7 @@ pub fn k_parens_unary_leaf(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     frontier_traces: &[u32],
     trace_bases: &[u32],
     matches: &mut [u32],
@@ -1307,7 +1308,7 @@ pub fn k_parens_emit(
     src_global_id_base: u32,
     target_len: u32,
     goal: &[Num],
-    inputs: &[Num],
+    inputs: &Tensor<Num>,
     dst_dims: &mut [Num],
     dst_meta: &mut [u32],
     dst_vc: &mut [u64],
