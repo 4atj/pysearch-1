@@ -1,4 +1,5 @@
 use super::*;
+use crate::progress;
 
 // -----------------------------------------------------------------------------
 // SINGLE EXPR LOGIC (Used when MatcherConfig::MAX_BUCKET_SIZE is None)
@@ -12,7 +13,7 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
         .all(|(&c, i)| c >= i.min_uses);
 
     if uses_required_vars && Matcher::match_all(&expr) {
-        println!("{expr}");
+        progress::println_match(format_args!("{expr}"));
         return;
     }
 
@@ -44,11 +45,13 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
     }
 
     if n > MAX_CACHE_LENGTH {
+        let _rec = progress::recursion_guard();
         for dfs_len in n + 1 + MIN_BINARY_OP_LEN..=MAX_LENGTH {
             find_binary_expressions_single::<true>(cn, cache, hashset_cache, dfs_len, n, &expr);
         }
         if n + 1 <= MAX_LENGTH {
             find_unary_operators_single(cn, cache, hashset_cache, n + 1, &expr);
+            progress::advance_work(UNARY_OPERATORS.len() as u64);
         }
         if !is_leaf_expr(OP_INDEX_PARENS, n + 2) && expr.op_idx < OP_INDEX_PARENS {
             save(
@@ -58,6 +61,7 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
                 cache,
                 hashset_cache,
             );
+            progress::advance_work(1);
         }
         return;
     }
@@ -85,7 +89,7 @@ fn visit_single_binary_op<Op: BinaryOpSpec>(
         if MatcherConfig::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
             let op_def = const { BinaryOp::of::<Op>() };
             if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
-                println!("{el}{op_idx}{er}");
+                progress::println_match(format_args!("{el}{op_idx}{er}"));
             }
         } else if let Some(output) = vec_apply_bin::<Op>(el.output.clone(), &er.output) {
             save(
@@ -148,11 +152,15 @@ fn find_binary_expressions_single_for_len<const BI_DIRECTIONAL: bool, const OP_L
     if const { (BINARY_OP_LEN_MASK & (1u16 << OP_LEN)) == 0 } || n <= k + OP_LEN {
         return;
     }
+    let (leaf_ops, nonleaf_ops) = binary_op_work_counts(n, OP_LEN);
+    let pair_units = leaf_ops.saturating_add(nonleaf_ops);
     for e_other in &cache[n - k - OP_LEN].exprs {
         if BI_DIRECTIONAL {
             find_binary_operators_single::<OP_LEN>(cn, cache, hashset_cache, n, e_fixed, e_other);
         }
         find_binary_operators_single::<OP_LEN>(cn, cache, hashset_cache, n, e_other, e_fixed);
+        let calls = if BI_DIRECTIONAL { 2 } else { 1 };
+        progress::advance_work(pair_units.saturating_mul(calls));
     }
 }
 
@@ -227,7 +235,7 @@ fn visit_single_unary_op<Op: UnaryOpSpec>(
         if MatcherConfig::MATCH_1BY1 && is_leaf_expr(op_idx, n) {
             let op_def = const { UnaryOp::of::<Op>() };
             if Matcher::match_unary_1by1(er, op_idx, &op_def) {
-                println!("{op_idx}{er}");
+                progress::println_match(format_args!("{op_idx}{er}"));
             }
         } else {
             save(

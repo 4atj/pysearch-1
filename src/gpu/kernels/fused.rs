@@ -1009,6 +1009,7 @@ pub fn k_fused_bin_nonroot(
     l_meta_buf: &[u32],
     l_vc_buf: &[u64],
     parent_level: u32,
+    l_start: usize,
     l_base: usize,
     l_stride: usize,
     l_count: usize,
@@ -1050,10 +1051,11 @@ pub fn k_fused_bin_nonroot(
     let goal_is_binary = (flags & comptime!(FLAG_GOAL_IS_BINARY)) != 0u32;
     let goal0 = goal[0usize];
 
-    let mut i = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let l_end = l_start + l_count;
+    let mut i = l_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while i < l_count {
+    while i < l_end {
         let l_meta = l_meta_buf[i];
         let l_vc = gpu_load_vc(l_meta, l_vc_buf, i);
         let l_id = load_src_id(false, 0u32, i);
@@ -1308,6 +1310,8 @@ pub fn k_fused_bin_root(
     r_base: usize,
     r_count: usize,
     r_gbase: u32,
+    pair_start: usize,
+    pair_count: usize,
     target_len: u32,
     c1_base: usize,
     c1_count: usize,
@@ -1339,11 +1343,12 @@ pub fn k_fused_bin_root(
     let goal_is_binary = (flags & comptime!(FLAG_GOAL_IS_BINARY)) != 0u32;
     let goal0 = goal[0usize];
     let total = l_count * r_count;
+    let pair_end = (pair_start + pair_count).min(total);
 
-    let mut tid = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let mut tid = pair_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while tid < total {
+    while tid < pair_end {
         let i = tid / r_count;
         let j = tid % r_count;
         let l_meta = l_meta_buf[i];

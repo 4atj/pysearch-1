@@ -1028,6 +1028,7 @@ pub fn k_unary_leaf(
     src_level_or_len: u32,
     src_base: usize,
     src_stride: usize,
+    src_start: usize,
     src_count: usize,
     src_global_id_base: u32,
     target_len: u32,
@@ -1043,10 +1044,11 @@ pub fn k_unary_leaf(
     let goal_is_binary = (flags & comptime!(FLAG_GOAL_IS_BINARY)) != 0u32;
     let goal0 = goal[0usize];
 
-    let mut i = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let src_end = src_start + src_count;
+    let mut i = src_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while i < src_count {
+    while i < src_end {
         let src_meta = src_meta_buf[i];
         let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len) && gpu_uses_required_vars(src_vc) {
@@ -1188,6 +1190,7 @@ pub fn k_parens_unary_leaf(
     src_level_or_len: u32,
     src_base: usize,
     src_stride: usize,
+    src_start: usize,
     src_count: usize,
     src_global_id_base: u32,
     target_len: u32,
@@ -1202,11 +1205,12 @@ pub fn k_parens_unary_leaf(
     let goal_is_binary = (flags & comptime!(FLAG_GOAL_IS_BINARY)) != 0u32;
     let goal0 = goal[0usize];
 
-    let mut i = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let src_end = src_start + src_count;
+    let mut i = src_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let p_op = comptime!(OP_INDEX_PARENS.raw());
 
-    while i < src_count {
+    while i < src_end {
         let src_meta = src_meta_buf[i];
         let src_vc = gpu_load_vc(src_meta, src_vc_buf, i);
         if gpu_can_use_required_vars(src_vc, target_len)

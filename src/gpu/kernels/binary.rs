@@ -532,6 +532,7 @@ pub fn k_bin_leaf_fast(
     outer_base: usize,
     outer_stride: usize,
     outer_count: usize,
+    outer_start: usize,
     outer_global_id_base: u32,
     inner_level: u32,
     inner_base: usize,
@@ -560,10 +561,11 @@ pub fn k_bin_leaf_fast(
     let goal0 = goal[0usize];
     let n_dirs = if is_root && !both_dirs { 1u32 } else { 2u32 };
 
-    let mut outer_idx = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let outer_end = outer_start + outer_count;
+    let mut outer_idx = outer_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while outer_idx < outer_count {
+    while outer_idx < outer_end {
         let outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
         let outer_meta = outer_meta_buf[outer_idx];
         let outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);
@@ -661,6 +663,7 @@ pub fn k_bin_leaf_bucket_scan(
     outer_base: usize,
     outer_stride: usize,
     outer_count: usize,
+    outer_start: usize,
     outer_global_id_base: u32,
     inner_level: u32,
     inner_base: usize,
@@ -698,10 +701,11 @@ pub fn k_bin_leaf_bucket_scan(
         inner_num_buckets
     };
 
-    let mut block_outer_base = (CUBE_POS_X * CUBE_DIM_X) as usize;
+    let outer_end = outer_start + outer_count;
+    let mut block_outer_base = outer_start + (CUBE_POS_X * CUBE_DIM_X) as usize;
     let grid_stride_x = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while block_outer_base < outer_count {
+    while block_outer_base < outer_end {
         let outer_idx = block_outer_base + tid;
         let mut outer_out0 = Num::from_int(0);
         let mut outer_meta = 0u32;
@@ -710,7 +714,7 @@ pub fn k_bin_leaf_bucket_scan(
         let mut active_fwd = 0u32;
         let mut active_bwd = 0u32;
 
-        if outer_idx < outer_count {
+        if outer_idx < outer_end {
             outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
             outer_meta = outer_meta_buf[outer_idx];
             outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);
@@ -884,6 +888,7 @@ pub fn k_bin_leaf_flat(
     outer_base: usize,
     outer_stride: usize,
     outer_count: usize,
+    outer_start: usize,
     outer_global_id_base: u32,
     inner_level: u32,
     inner_base: usize,
@@ -912,10 +917,11 @@ pub fn k_bin_leaf_flat(
         inner_count
     };
 
-    let mut outer_idx = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let outer_end = outer_start + outer_count;
+    let mut outer_idx = outer_start + (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride_x = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
 
-    while outer_idx < outer_count {
+    while outer_idx < outer_end {
         let outer_out0 = load_src_out0(is_root, cache_out_dims, outer_dims, outer_base, outer_idx);
         let outer_meta = outer_meta_buf[outer_idx];
         let outer_vc = gpu_load_vc(outer_meta, outer_vc_buf, outer_idx);

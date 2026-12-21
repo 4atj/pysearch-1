@@ -200,7 +200,6 @@ pub const LITERALS: &[Num] = &[];
 /// Include all numbers in `1..=MAX_LITERAL` in addition to `LITERALS`. Larger
 /// ranges provide bigger constants at the cost of more literal candidates.
 pub const MAX_LITERAL: Num = 999;
-
 crate::define_binary_operators! {
     OpOr,
     OpSpaceOr,

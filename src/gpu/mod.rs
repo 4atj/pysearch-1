@@ -5,6 +5,8 @@ mod matcher;
 mod operators;
 mod ops;
 
+use std::sync::atomic::Ordering;
+
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
@@ -19,6 +21,8 @@ use crate::{
         Matcher, MatcherConfig, Num, BINARY_OPERATORS, BINARY_OP_META, ERROR_VALUE, GOAL, INPUTS,
         MAX_CACHE_LENGTH, MAX_LENGTH, MIN_FUSED_LVL, UNARY_OPERATORS, UNARY_OP_META,
     },
+    progress::Progress,
+    progress::ProgressReporter,
     search::{Cache, HashSetCache},
 };
 
@@ -117,6 +121,145 @@ struct FrontierLevelGpu {
     exact: bool,
 }
 
+struct ProgressSyncState {
+    // Real work units shown in the report, credited only once a readback
+    // confirms that the launches producing them have completed.
+    pending_work: u64,
+    // Cost units estimate how long the pending launches take on the GPU.
+    // Each kernel weights its work by its measured relative cost so that
+    // checkpoints land near the reporter interval for every kernel family.
+    pending_cost: u64,
+    // When the last stream marker was submitted. A launch that stays below
+    // the cost threshold still flushes after one reporter interval so sparse
+    // host-bound stages do not go stale.
+    last_checkpoint: std::time::Instant,
+}
+
+struct ProgressSyncShared {
+    state: std::sync::Mutex<ProgressSyncState>,
+    // Sender side of the marker queue. The launch thread submits markers
+    // directly at checkpoint boundaries so a fence always lands after exactly
+    // the launches it accounts for; the waiter only awaits completed fences.
+    marker_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<(ProgressMarker, u64)>>>,
+    // Estimated total GPU-time cost for the current stage. It starts from a
+    // conservative plan and is only lowered as real flush costs are observed,
+    // so the displayed fraction never stalls waiting for a rising estimate.
+    estimated_total: std::sync::atomic::AtomicU64,
+    // Refined denominator target from observed flush costs. It is lower-only;
+    // the published denominator follows it with a short time constant so a
+    // recalibration does not make the percentage jump in one update.
+    target_total: std::sync::atomic::AtomicU64,
+    // Last time the published denominator was refined. Used to make the
+    // downward smoothing rate depend on elapsed time, not update count.
+    last_estimate_refine: std::sync::Mutex<std::time::Instant>,
+    // Cost already confirmed complete by readbacks or stream markers.
+    done_cost: std::sync::atomic::AtomicU64,
+    // Cumulative model cost of work launched inside flush_frontier_level.
+    flush_cost_launched: std::sync::atomic::AtomicU64,
+    // Cumulative root nonleaf emit work launched; paired with
+    // flush_cost_launched to calibrate the flush-cost estimate.
+    root_emit_work: std::sync::atomic::AtomicU64,
+}
+
+type ProgressMarker = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+struct ProgressSyncGuard {
+    shared: std::sync::Arc<ProgressSyncShared>,
+    waiter: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ProgressSyncGuard {
+    fn drop(&mut self) {
+        // Closing the marker queue lets the waiter finish after the markers
+        // already submitted. Stage teardown has synchronized the stream, so
+        // this join does not wait on unfinished GPU work.
+        self.shared
+            .marker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = self.waiter.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_progress_marker(mut marker: ProgressMarker) {
+    use std::task::{Context, Poll, Wake, Waker};
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    let waker = Waker::from(std::sync::Arc::new(NoopWake));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match std::future::Future::poll(marker.as_mut(), &mut cx) {
+            Poll::Ready(()) => return,
+            Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+}
+
+// Time constant for the denominator to approach a refined target. The
+// refinement target can move down noticeably when late flush ratios arrive;
+// trailing it over a few reporter intervals keeps percentage updates tied to
+// completed work instead of jumping when the estimate changes.
+const ESTIMATE_REFINE_TAU_SECS: f64 = 0.35;
+
+// Publish the completed-cost fraction using the current denominator. The
+// target only shrinks and the smoothed denominator only approaches it from
+// above, so this is monotonic as long as done_cost grows.
+fn publish_gpu_progress(shared: &ProgressSyncShared) {
+    let mut total = shared.estimated_total.load(Ordering::Relaxed);
+    let target = shared.target_total.load(Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    let dt = {
+        let mut last = shared
+            .last_estimate_refine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dt = now.saturating_duration_since(*last).as_secs_f64();
+        *last = now;
+        dt
+    };
+    if target > 0 && target < total && dt > 0.0 {
+        let alpha = 1.0 - (-dt / ESTIMATE_REFINE_TAU_SECS).exp();
+        let refined = total as f64 - alpha * (total - target) as f64;
+        let next = (refined.round() as u64).clamp(target, total);
+        if next < total {
+            shared.estimated_total.store(next, Ordering::Relaxed);
+            total = next;
+        }
+    }
+    if total == 0 {
+        return;
+    }
+    let done = shared.done_cost.load(Ordering::Relaxed);
+    Progress.set(done as f64 / total as f64);
+}
+
+// Aim checkpoints slightly below the reporter's update interval so each
+// displayed count reflects freshly completed GPU work. The cost weights are
+// calibrated to this threshold rather than adapting at runtime, so JIT
+// compile spikes or incidental readbacks cannot inflate chunk sizes.
+const DEFAULT_PROGRESS_THRESHOLD: u64 = 6_400_000_000;
+// Short stages have totals far below the default threshold. Dividing the
+// stage total into this many checkpoints keeps their percentage moving too;
+// the default threshold caps the cadence on long stages where a small
+// fraction of the total already represents a full reporter interval.
+const PROGRESS_CHECKPOINTS: u64 = 24;
+// Credit completed work promptly even when pending launches stay below the
+// cost threshold (e.g. host-bound launch loops or mandatory readbacks that
+// reset the pending snapshot before it reaches the threshold).
+const PROGRESS_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
+
+fn progress_threshold(estimated_total: u64) -> u64 {
+    if estimated_total == 0 {
+        return DEFAULT_PROGRESS_THRESHOLD;
+    }
+    (estimated_total / PROGRESS_CHECKPOINTS).clamp(1, DEFAULT_PROGRESS_THRESHOLD)
+}
+
 pub struct GpuSearchContext {
     client: Client,
     goal_is_binary: bool,
@@ -158,6 +301,13 @@ pub struct GpuSearchContext {
     d_dedupe_chunk_meta: Handle,
     d_dedupe_chunk_vc: Handle,
     d_dedupe_chunk_traces: Handle,
+
+    progress: Option<Progress>,
+    progress_sync: std::sync::Arc<ProgressSyncShared>,
+    // Depth of nested flush_frontier_level calls; zero at top-level flushes.
+    flush_depth: usize,
+    progress_root_plan_cost: u64,
+    progress_root_emit_total: u64,
 }
 
 impl GpuSearchContext {
@@ -672,6 +822,24 @@ impl GpuSearchContext {
             d_dedupe_chunk_meta: dummy_num.clone(),
             d_dedupe_chunk_vc: dummy_num.clone(),
             d_dedupe_chunk_traces: dummy_num.clone(),
+            progress: None,
+            progress_sync: std::sync::Arc::new(ProgressSyncShared {
+                state: std::sync::Mutex::new(ProgressSyncState {
+                    pending_work: 0,
+                    pending_cost: 0,
+                    last_checkpoint: std::time::Instant::now(),
+                }),
+                marker_tx: std::sync::Mutex::new(None),
+                estimated_total: std::sync::atomic::AtomicU64::new(0),
+                target_total: std::sync::atomic::AtomicU64::new(0),
+                last_estimate_refine: std::sync::Mutex::new(std::time::Instant::now()),
+                done_cost: std::sync::atomic::AtomicU64::new(0),
+                flush_cost_launched: std::sync::atomic::AtomicU64::new(0),
+                root_emit_work: std::sync::atomic::AtomicU64::new(0),
+            }),
+            flush_depth: 0,
+            progress_root_plan_cost: 0,
+            progress_root_emit_total: 0,
         };
 
         for lvl in 1..cache.len() {
@@ -771,7 +939,130 @@ impl GpuSearchContext {
             .client
             .read_one(handle.clone())
             .map_err(|e| format!("GPU read_one failed: {e:?}"))?;
+        self.credit_progress_after_sync();
         Ok(u32::from_bytes(&bytes)[0])
+    }
+
+    fn reset_progress_checkpoint(&self) {
+        let mut state = self
+            .progress_sync
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.pending_work = 0;
+        state.pending_cost = 0;
+        state.last_checkpoint = std::time::Instant::now();
+        self.progress_sync
+            .estimated_total
+            .store(0, Ordering::Relaxed);
+        self.progress_sync.target_total.store(0, Ordering::Relaxed);
+        *self
+            .progress_sync
+            .last_estimate_refine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        self.progress_sync.done_cost.store(0, Ordering::Relaxed);
+        self.progress_sync
+            .flush_cost_launched
+            .store(0, Ordering::Relaxed);
+        self.progress_sync
+            .root_emit_work
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Start the background marker waiter. The launch thread submits markers
+    /// directly from `note_progress` at checkpoint boundaries, so a fence
+    /// always follows exactly the launches it accounts for. The waiter only
+    /// blocks until each fence completes, then credits that snapshot.
+    fn start_progress_sync(&self) -> ProgressSyncGuard {
+        let shared = self.progress_sync.clone();
+        let waiter_shared = shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<(ProgressMarker, u64)>();
+        *shared.marker_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let waiter = std::thread::Builder::new()
+            .name("gpu-progress-wait".to_string())
+            .spawn(move || {
+                for (marker, cost) in rx {
+                    wait_progress_marker(marker);
+                    if cost > 0 {
+                        waiter_shared.done_cost.fetch_add(cost, Ordering::Relaxed);
+                        publish_gpu_progress(&waiter_shared);
+                    }
+                }
+            })
+            .expect("failed to spawn GPU progress waiter");
+        ProgressSyncGuard {
+            shared,
+            waiter: Some(waiter),
+        }
+    }
+
+    /// Submit a stream fence for the work accumulated since the last
+    /// checkpoint. Called on the launch thread so the fence is recorded before
+    /// any later launch can be enqueued; the waiter only awaits completion.
+    fn submit_progress_marker(&self, cost: u64) {
+        let tx = self
+            .progress_sync
+            .marker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx else {
+            return;
+        };
+        let future = self.client.sync();
+        let marker: ProgressMarker = Box::pin(async move {
+            let _ = future.await;
+        });
+        let _ = tx.send((marker, cost));
+    }
+
+    /// Item count for a GPU launch whose cost reaches one checkpoint
+    /// threshold so a marker is submitted for each chunk. Uses the exact
+    /// (unrounded) cost formula to account for the single rounding step
+    /// `note_progress` applies to the whole chunk. Returns all items when
+    /// progress tracking is inactive.
+    fn progress_chunk_items(&self, units_per_item: u64, weight: u64, total_items: usize) -> usize {
+        if self.progress.is_none() || units_per_item == 0 || total_items == 0 {
+            return total_items;
+        }
+        // Match the chunk budget to the checkpoint threshold: a chunk should
+        // complete within roughly one reporter interval, and large kernels
+        // still retain the minimum chunk sizes set by their launch paths.
+        let target = self.progress_sync.target_total.load(Ordering::Relaxed);
+        let budget = progress_threshold(target).max(1);
+        let denominator = (units_per_item as u128).saturating_mul(weight.max(1) as u128);
+        if denominator == 0 {
+            return total_items;
+        }
+        // Smallest item count whose rounded cost reaches the threshold:
+        // ceil(items * units * weight / 100) >= budget.
+        let numerator = 100u128.saturating_mul((budget - 1) as u128);
+        let items = (numerator / denominator + 1).min(total_items as u128);
+        items as usize
+    }
+
+    fn credit_progress_after_sync(&self) {
+        if self.progress.is_none() {
+            return;
+        }
+        {
+            let mut state = self
+                .progress_sync
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.pending_work == 0 {
+                return;
+            }
+            let done_cost = state.pending_cost;
+            state.pending_work = 0;
+            state.pending_cost = 0;
+            self.progress_sync
+                .done_cost
+                .fetch_add(done_cost, Ordering::Relaxed);
+        };
+        publish_gpu_progress(&self.progress_sync);
     }
 
     fn zero_u32(&self, handle: &Handle) {
@@ -854,7 +1145,116 @@ impl GpuSearchContext {
         (MIN_FUSED_LVL <= first && len == first) || (MIN_FUSED_LVL <= last && len == last)
     }
 
+    pub(super) fn note_root_emit_work(&self, work: u64) {
+        self.progress_sync
+            .root_emit_work
+            .fetch_add(work, Ordering::Relaxed);
+    }
+
+    /// Record progress for GPU launches just enqueued. `units` is real work
+    /// shown to the user; `weight` scales it to an estimated GPU-time cost so
+    /// checkpoints land near the reporter interval for every kernel family.
+    pub(super) fn note_progress(&self, units: u64, weight: u64) {
+        if self.progress.is_none() || units == 0 {
+            return;
+        }
+        let cost = units.saturating_mul(weight.max(1)).div_ceil(100).max(1);
+        if self.flush_depth > 0 {
+            self.progress_sync
+                .flush_cost_launched
+                .fetch_add(cost, Ordering::Relaxed);
+        }
+        let now = std::time::Instant::now();
+        let checkpoint = {
+            let mut state = self
+                .progress_sync
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.pending_work = state.pending_work.saturating_add(units);
+            state.pending_cost = state.pending_cost.saturating_add(cost);
+            let threshold =
+                progress_threshold(self.progress_sync.estimated_total.load(Ordering::Relaxed));
+            let stale =
+                now.saturating_duration_since(state.last_checkpoint) >= PROGRESS_SYNC_INTERVAL;
+            if state.pending_work > 0 && (state.pending_cost >= threshold || stale) {
+                let cost = state.pending_cost;
+                state.pending_work = 0;
+                state.pending_cost = 0;
+                state.last_checkpoint = now;
+                Some(cost)
+            } else {
+                None
+            }
+        };
+        if let Some(cost) = checkpoint {
+            self.submit_progress_marker(cost);
+        }
+    }
+
+    /// Re-estimate the stage total from observed flush cost per root-emit work.
+    /// Called only at top-level flush boundaries, after the cumulative flush
+    /// cost and root-emit work launched so far are known. The estimate is only
+    /// lowered: a conservative initial denominator may shrink as real flush
+    /// ratios arrive, but never grows, so the percentage cannot stall.
+    fn recalibrate_flush_estimate(&self) {
+        let root_total = self.progress_root_emit_total;
+        let root_done = self.progress_sync.root_emit_work.load(Ordering::Relaxed);
+        let flush_done = self
+            .progress_sync
+            .flush_cost_launched
+            .load(Ordering::Relaxed);
+        if root_total == 0 || root_done == 0 || flush_done == 0 {
+            return;
+        }
+        // Early root emissions are filtered heavily, so their observed flush
+        // ratio badly underestimates the deeper cascades they will trigger.
+        // Wait until at least half the root work has launched before using
+        // the ratio to lower the denominator.
+        if root_done.saturating_mul(2) < root_total {
+            return;
+        }
+        let remaining_root = root_total.saturating_sub(root_done);
+        // Multiply in u128: flush_done * remaining_root easily exceeds u64
+        // for long stages, and saturating that product would collapse the
+        // remaining estimate and send the percentage to 100% early.
+        let extra_flush =
+            ((flush_done as u128 * remaining_root as u128) / root_done as u128) as u64;
+        let total_flush_est = flush_done.saturating_add(extra_flush);
+        let new_total = self
+            .progress_root_plan_cost
+            .saturating_add(total_flush_est)
+            .max(1);
+        let prev = self.progress_sync.target_total.load(Ordering::Relaxed);
+        if prev == 0 || new_total < prev {
+            self.progress_sync
+                .target_total
+                .store(new_total, Ordering::Relaxed);
+            publish_gpu_progress(&self.progress_sync);
+        }
+    }
+
     pub(super) fn flush_frontier_level(&mut self, cur_len: usize) -> Result<(), String> {
+        let before = self
+            .progress_sync
+            .flush_cost_launched
+            .load(Ordering::Relaxed);
+        self.flush_depth += 1;
+        let res = self.flush_frontier_level_inner(cur_len);
+        self.flush_depth -= 1;
+        if res.is_ok() && self.flush_depth == 0 {
+            let after = self
+                .progress_sync
+                .flush_cost_launched
+                .load(Ordering::Relaxed);
+            if after > before {
+                self.recalibrate_flush_estimate();
+            }
+        }
+        res
+    }
+
+    fn flush_frontier_level_inner(&mut self, cur_len: usize) -> Result<(), String> {
         if cur_len + 1 >= MAX_LENGTH {
             return Ok(());
         }
@@ -889,7 +1289,8 @@ impl GpuSearchContext {
         let want_fused_unary = cur_len + 2 == MAX_LENGTH && self.unary_leaf_mask != 0;
         let mut did_unary = false;
 
-        for next_len in (cur_len + 1 + MIN_BINARY_OP_LEN)..=MAX_LENGTH {
+        let first_next_len = cur_len + 1 + MIN_BINARY_OP_LEN;
+        for next_len in first_next_len..=MAX_LENGTH {
             for op_len in 0..MAX_OP_LEN {
                 if next_len <= cur_len + op_len {
                     continue;
@@ -953,7 +1354,43 @@ impl GpuSearchContext {
         Ok(())
     }
 
-    pub fn search_root_len(&mut self, cache: &Cache, n: usize) -> Result<(), String> {
+    pub fn search_root_len(
+        &mut self,
+        cache: &Cache,
+        n: usize,
+        stage_label: &str,
+    ) -> Result<(), String> {
+        let mut stage_progress = ProgressReporter::start(stage_label);
+        let (root_plan_cost, root_emit_total) = self.root_cost_plan(n);
+        let flush_item_cost = self.flush_cost_per_item(n);
+        // Conservative initial flush prior. Root emits are filtered before
+        // they become frontier items, so the planner's per-item cost
+        // overestimates actual flush cost by roughly 7x. A 0.16 factor sits
+        // just above the largest measured ratio (0.148) and leaves room for
+        // run-to-run variance; top-level flush boundaries then lower the
+        // denominator as real flush costs arrive.
+        let flush_prior = if root_emit_total > 0 && flush_item_cost > 0 {
+            root_emit_total
+                .saturating_mul(flush_item_cost)
+                .saturating_mul(4)
+                / 25
+        } else {
+            0
+        };
+        let initial_total = root_plan_cost.saturating_add(flush_prior).max(1);
+        self.reset_progress_checkpoint();
+        self.progress_root_plan_cost = root_plan_cost;
+        self.progress_root_emit_total = root_emit_total;
+        self.progress_sync
+            .estimated_total
+            .store(initial_total, Ordering::Relaxed);
+        self.progress_sync
+            .target_total
+            .store(initial_total, Ordering::Relaxed);
+        crate::progress::begin_work(initial_total);
+        self.progress = Some(stage_progress.handle());
+        let progress_sync = self.start_progress_sync();
+
         self.zero_u32(&self.d_match_count);
 
         for lvl in (MAX_CACHE_LENGTH + 1)..MAX_LENGTH.saturating_sub(1) {
@@ -981,8 +1418,10 @@ impl GpuSearchContext {
                 if r_count == 0 {
                     continue;
                 }
+                let leaf = self.has_any_ops(op_len, n, true);
+                let nonleaf = n < MAX_LENGTH && self.has_any_ops(op_len, n, false);
 
-                if self.has_any_ops(op_len, n, true) {
+                if leaf {
                     let swap_oi = k_count < SWAP_OUTER_INNER_THRESHOLD && r_count > k_count;
                     let (outer_lvl, outer_cnt, inner_lvl) = if swap_oi {
                         (r_len, r_count, k)
@@ -1016,7 +1455,7 @@ impl GpuSearchContext {
                         );
                     }
                 }
-                if n < MAX_LENGTH && self.has_any_ops(op_len, n, false) {
+                if nonleaf {
                     if Self::is_fused_target_len(n) {
                         self.fused_bin_root(k, r_len, n, op_len);
                     } else {
@@ -1034,12 +1473,14 @@ impl GpuSearchContext {
             let cnt = self.cache_levels[n - 1].as_ref().map_or(0, |c| c.count);
             self.emit_unary_batched(true, n - 1, cnt, n)?;
         }
-
         for lvl in n..MAX_LENGTH.saturating_sub(1) {
             self.flush_frontier_level(lvl)?;
         }
-
         let match_count = self.read_u32(&self.d_match_count)? as usize;
+        drop(progress_sync);
+        crate::progress::complete_work();
+        self.progress = None;
+        stage_progress.finish();
         if match_count == 0 {
             return Ok(());
         }

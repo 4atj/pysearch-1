@@ -143,7 +143,7 @@ pub const META_DEDUPE_KEY_MASK: u32 = !(META_OP_MASK | META_PREC_MASK);
 
 // Flush dedupe applies at levels <= FRONTIER_DEDUPE_MAX_LVL for count >= DEDUPE_MIN_COUNT.
 pub const DEDUPE_MIN_COUNT: usize = 16_384;
-pub const DEDUPE_SLICE_ITEMS: usize = 16_777_216; // 2^24
+pub const DEDUPE_SLICE_ITEMS: usize = 1 << 26; // 256 MB
 pub const DEDUPE_CHUNK_ITEMS: usize = 262_144;
 pub const DEDUPE_HASH_META_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 pub const DEDUPE_HASH_VC_MIX: u64 = 0xc2b2_ae3d_27d4_eb4f;
@@ -151,17 +151,11 @@ pub const DEDUPE_HASH_VC_MIX: u64 = 0xc2b2_ae3d_27d4_eb4f;
 pub const DEDUPE_NO_SLOT: u32 = u32::MAX;
 // Sentinel slot: outranked by an exact-key owner (dropped directly).
 pub const DEDUPE_DROP: u32 = u32::MAX - 1;
-// Mark table: next_pow2(items) slots of owner_idx + 1, capped at 2^26 (256 MiB).
-// Hits are verified; distinct from the leaf_fast out0 hash below.
-pub const DEDUPE_TABLE_MAX_SLOTS: usize = 1 << 26;
 
-/// Mark-table length: next_pow2(max(items, 1024)), capped at `DEDUPE_TABLE_MAX_SLOTS`.
+/// Mark-table length: next_pow2(max(items, 1024)).
 #[inline(always)]
 pub fn dedupe_table_len_for(items: usize) -> usize {
-    items
-        .max(1024)
-        .next_power_of_two()
-        .min(DEDUPE_TABLE_MAX_SLOTS)
+    items.max(1024).next_power_of_two()
 }
 
 // Hash table / Bloom filter layout.

@@ -1,7 +1,10 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use super::{kernels::*, ops::*, GpuSearchContext, MAX_GRID_X};
+use super::{
+    kernels::*, ops::*, GpuSearchContext, MAX_GRID_X, MAX_OP_LEN, SWAP_OUTER_INNER_THRESHOLD,
+};
+use crate::operator::MIN_BINARY_OP_LEN;
 use crate::params::{Num, MAX_LENGTH};
 
 const MAX_PAIRS_PER_BATCH: u64 = 67_108_864;
@@ -12,6 +15,24 @@ const BSCAN_MIN_GRID_X: u64 = 256;
 const BSCAN_MAX_GRID_Y: usize = 256;
 const BATCH_SCALE_FIT: f64 = 0.90;
 const BATCH_SCALE_SHRINK: f64 = 0.85;
+// Smallest heavy-kernel chunk that still fills the GPU. Calibration may
+// shrink the budget, but splitting below this loses occupancy.
+const MIN_FUSED_PAIR_CHUNK: usize = 1_048_576;
+
+// Relative GPU-time cost of one display-work unit, measured on a warm
+// profiled run. Fused binary work is the reference (100); kernels whose
+// display work is inflated by wide scans use smaller weights so checkpoints
+// still land near the reporter interval.
+const LEAF_FAST_WEIGHT: u64 = 30;
+const LEAF_SCAN_WEIGHT: u64 = 1;
+const PRELEAF_WEIGHT: u64 = 14;
+const FUSED_BINARY_WEIGHT: u64 = 100;
+const FUSED_UNARY_WEIGHT: u64 = 170;
+const FUSED_PARENS_WEIGHT: u64 = 1280;
+const EMIT_NONLEAF_WEIGHT: u64 = 450;
+const EMIT_FRONTIER_WEIGHT: u64 = 720;
+const EMIT_UNARY_WEIGHT: u64 = 500;
+const DEDUPE_WEIGHT: u64 = 100;
 
 #[inline]
 fn next_mask_chunk(rem: &mut u64, max_bits: u32) -> u64 {
@@ -27,6 +48,380 @@ fn next_mask_chunk(rem: &mut u64, max_bits: u32) -> u64 {
 }
 
 impl GpuSearchContext {
+    #[inline]
+    fn planned_cost(units: u64, weight: u64) -> u64 {
+        if units == 0 {
+            0
+        } else {
+            units.saturating_mul(weight.max(1)).div_ceil(100).max(1)
+        }
+    }
+
+    fn plan_leaf_cost(
+        &self,
+        is_root: bool,
+        outer_count: usize,
+        inner_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+        both_dirs: bool,
+    ) -> u64 {
+        let Some(inner) = self.cache_levels.get(inner_lvl).and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        if outer_count == 0 || inner.count == 0 {
+            return 0;
+        }
+        let leaf_mask = self.op_mask(op_len, target_len, true, false);
+        let bs_mask = self.op_mask(op_len, target_len, true, true);
+        if leaf_mask == 0 && bs_mask == 0 {
+            return 0;
+        }
+        let dirs = if is_root && !both_dirs { 1u64 } else { 2u64 };
+        let outer = outer_count as u64;
+        let mut cost = 0u64;
+        if GPU_BUCKETING && leaf_mask != 0 {
+            cost = cost.saturating_add(Self::planned_cost(
+                outer
+                    .saturating_mul(leaf_mask.count_ones() as u64)
+                    .saturating_mul(dirs),
+                LEAF_FAST_WEIGHT,
+            ));
+        }
+        if bs_mask != 0 {
+            let scan_items = if GPU_BUCKETING {
+                inner.num_scan_buckets as u64
+            } else {
+                inner.count as u64
+            };
+            cost = cost.saturating_add(Self::planned_cost(
+                outer
+                    .saturating_mul(scan_items)
+                    .saturating_mul(bs_mask.count_ones() as u64)
+                    .saturating_mul(dirs),
+                LEAF_SCAN_WEIGHT,
+            ));
+        }
+        cost
+    }
+
+    fn plan_preleaf_cost(
+        &self,
+        left_count: usize,
+        right_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) -> u64 {
+        let Some(right) = self.cache_levels.get(right_lvl).and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        if left_count == 0 || right.count == 0 || op_mask == 0 {
+            return 0;
+        }
+        let work_per_pair =
+            (op_mask.count_ones() as u64 + self.unary_leaf_mask.count_ones() as u64).max(1);
+        Self::planned_cost(
+            (left_count as u64)
+                .saturating_mul(right.count as u64)
+                .saturating_mul(work_per_pair),
+            PRELEAF_WEIGHT,
+        )
+    }
+
+    fn plan_fused_root_cost(
+        &self,
+        l_lvl: usize,
+        r_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) -> u64 {
+        let Some(left) = self.cache_levels.get(l_lvl).and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        let Some(right) = self.cache_levels.get(r_lvl).and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        if left.count == 0 || right.count == 0 || op_mask == 0 {
+            return 0;
+        }
+        let addr = self.addr_type_for(&[&self.all_cache_out_dims, &self.d_global_hash]);
+        let total_pairs = left.count.saturating_mul(right.count);
+        let total_pairs = if addr == AddressType::U32 {
+            total_pairs & u32::MAX as usize
+        } else {
+            total_pairs
+        };
+        let units_per_pair = (op_mask.count_ones().max(1) as u64).saturating_mul(2);
+        Self::planned_cost(
+            (total_pairs as u64).saturating_mul(units_per_pair),
+            FUSED_BINARY_WEIGHT,
+        )
+    }
+
+    fn plan_fused_nonroot_cost_per_item(
+        &self,
+        r_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) -> u64 {
+        let Some(right) = self.cache_levels.get(r_lvl).and_then(|c| c.as_ref()) else {
+            return 0;
+        };
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        if right.count == 0 || op_mask == 0 {
+            return 0;
+        }
+        let units_per_parent = (right.count as u64)
+            .saturating_mul(op_mask.count_ones().max(1) as u64)
+            .saturating_mul(2);
+        Self::planned_cost(units_per_parent, FUSED_BINARY_WEIGHT)
+    }
+
+    fn plan_emit_nonleaf_cost(
+        &self,
+        is_root: bool,
+        left_count: usize,
+        right_lvl: usize,
+        target_len: usize,
+        op_len: usize,
+    ) -> (u64, u64) {
+        if target_len + 1 == MAX_LENGTH {
+            return (
+                self.plan_preleaf_cost(left_count, right_lvl, target_len, op_len),
+                0,
+            );
+        }
+        let Some(right) = self.cache_levels.get(right_lvl).and_then(|c| c.as_ref()) else {
+            return (0, 0);
+        };
+        let op_mask = self.op_mask(op_len, target_len, false, false);
+        let n_ops = op_mask.count_ones() as u64;
+        if left_count == 0 || right.count == 0 || n_ops == 0 {
+            return (0, 0);
+        }
+        let work = (left_count as u64)
+            .saturating_mul(right.count as u64)
+            .saturating_mul(n_ops);
+        let cost = Self::planned_cost(work, EMIT_NONLEAF_WEIGHT);
+        let emit_work = if is_root { work } else { 0 };
+        (cost, emit_work)
+    }
+
+    fn plan_emit_unary_cost(&self, src_count: usize, target_len: usize) -> u64 {
+        if src_count == 0 || self.unary_all_mask == 0 {
+            return 0;
+        }
+        if target_len >= MAX_LENGTH - 1 {
+            if self.unary_leaf_mask == 0 {
+                return 0;
+            }
+            Self::planned_cost(
+                (src_count as u64).saturating_mul(self.unary_leaf_mask.count_ones() as u64),
+                EMIT_UNARY_WEIGHT,
+            )
+        } else {
+            Self::planned_cost(
+                (src_count as u64).saturating_mul(self.unary_all_mask.count_ones() as u64),
+                EMIT_FRONTIER_WEIGHT,
+            )
+        }
+    }
+
+    fn plan_emit_parens_cost(&self, src_count: usize, target_len: usize) -> u64 {
+        if src_count == 0
+            || target_len < 4
+            || target_len > MAX_LENGTH
+            || Self::is_leaf_parens(target_len)
+        {
+            return 0;
+        }
+        if target_len + 1 == MAX_LENGTH {
+            Self::planned_cost(src_count as u64, EMIT_UNARY_WEIGHT)
+        } else {
+            Self::planned_cost(src_count as u64, EMIT_FRONTIER_WEIGHT)
+        }
+    }
+
+    fn plan_fused_unary_cost_per_item(&self) -> u64 {
+        if self.unary_all_mask == 0 {
+            return 0;
+        }
+        Self::planned_cost(
+            self.unary_all_mask.count_ones().max(1) as u64,
+            FUSED_UNARY_WEIGHT,
+        )
+    }
+
+    fn plan_fused_parens_cost_per_item(&self) -> u64 {
+        Self::planned_cost(1, FUSED_PARENS_WEIGHT)
+    }
+
+    /// Estimated total cost of all root launches and the root-emit work that
+    /// later flushes will consume. Mirrors the launch conditions in
+    /// `search_root_len` without touching the GPU.
+    pub(super) fn root_cost_plan(&self, n: usize) -> (u64, u64) {
+        let mut total = 0u64;
+        let mut root_emit = 0u64;
+        let max_k = n.saturating_sub(MIN_BINARY_OP_LEN);
+        for k in 1..max_k {
+            if k >= MAX_GPU_LEVELS {
+                continue;
+            }
+            let k_count = self
+                .cache_levels
+                .get(k)
+                .and_then(|c| c.as_ref())
+                .map_or(0, |c| c.count);
+            if k_count == 0 {
+                continue;
+            }
+            for op_len in 0..MAX_OP_LEN {
+                if n <= k + op_len {
+                    continue;
+                }
+                let r_len = n - k - op_len;
+                if r_len < 1 || r_len >= MAX_GPU_LEVELS {
+                    continue;
+                }
+                let r_count = self
+                    .cache_levels
+                    .get(r_len)
+                    .and_then(|c| c.as_ref())
+                    .map_or(0, |c| c.count);
+                if r_count == 0 {
+                    continue;
+                }
+                let leaf = self.has_any_ops(op_len, n, true);
+                let nonleaf = n < MAX_LENGTH && self.has_any_ops(op_len, n, false);
+                if leaf {
+                    let swap_oi = k_count < SWAP_OUTER_INNER_THRESHOLD && r_count > k_count;
+                    let (outer_lvl, outer_cnt, inner_lvl) = if swap_oi {
+                        (r_len, r_count, k)
+                    } else {
+                        (k, k_count, r_len)
+                    };
+                    let p_swap = r_count < SWAP_OUTER_INNER_THRESHOLD && k_count > r_count;
+                    let (p_outer, p_inner) = if p_swap { (k, r_len) } else { (r_len, k) };
+                    let mergeable = k != r_len && p_outer == outer_lvl && p_inner == inner_lvl;
+                    if !(mergeable && k > r_len) {
+                        total = total.saturating_add(self.plan_leaf_cost(
+                            true,
+                            outer_cnt,
+                            inner_lvl,
+                            n,
+                            op_len,
+                            mergeable && k < r_len,
+                        ));
+                    }
+                }
+                if nonleaf {
+                    if Self::is_fused_target_len(n) {
+                        total =
+                            total.saturating_add(self.plan_fused_root_cost(k, r_len, n, op_len));
+                    } else {
+                        let (cost, emit) =
+                            self.plan_emit_nonleaf_cost(true, k_count, r_len, n, op_len);
+                        total = total.saturating_add(cost);
+                        root_emit = root_emit.saturating_add(emit);
+                    }
+                }
+            }
+        }
+        if n >= 4 && !Self::is_leaf_parens(n) && n - 2 < MAX_GPU_LEVELS {
+            let cnt = self
+                .cache_levels
+                .get(n - 2)
+                .and_then(|c| c.as_ref())
+                .map_or(0, |c| c.count);
+            total = total.saturating_add(self.plan_emit_parens_cost(cnt, n));
+        }
+        if n >= 2 && n - 1 < MAX_GPU_LEVELS {
+            let cnt = self
+                .cache_levels
+                .get(n - 1)
+                .and_then(|c| c.as_ref())
+                .map_or(0, |c| c.count);
+            total = total.saturating_add(self.plan_emit_unary_cost(cnt, n));
+        }
+        (total.max(1), root_emit)
+    }
+
+    /// Direct launch cost per input item entering a flush at `cur_len`.
+    /// Recursive downstream flushes are accounted for by the retention prior
+    /// and calibrated from observed flush cost at runtime.
+    pub(super) fn flush_cost_per_item(&self, cur_len: usize) -> u64 {
+        if cur_len + 1 >= MAX_LENGTH {
+            return 0;
+        }
+        let mut cost = 0u64;
+        if cur_len <= FRONTIER_DEDUPE_MAX_LVL && self.dedupe_enabled {
+            // Mark table + slice + chunk copy, roughly four work units/item.
+            cost = cost.saturating_add(Self::planned_cost(4, DEDUPE_WEIGHT));
+        }
+        let want_fused_unary = cur_len + 2 == MAX_LENGTH && self.unary_leaf_mask != 0;
+        let mut did_unary = false;
+        let first_next_len = cur_len + 1 + MIN_BINARY_OP_LEN;
+        for next_len in first_next_len..=MAX_LENGTH {
+            for op_len in 0..MAX_OP_LEN {
+                if next_len <= cur_len + op_len {
+                    continue;
+                }
+                let r_len = next_len - cur_len - op_len;
+                if r_len < 1 || r_len >= MAX_GPU_LEVELS {
+                    continue;
+                }
+                if self
+                    .cache_levels
+                    .get(r_len)
+                    .and_then(|c| c.as_ref())
+                    .is_none_or(|c| c.count == 0)
+                {
+                    continue;
+                }
+                if self.has_any_ops(op_len, next_len, true) {
+                    let leaf_mask = self.op_mask(op_len, next_len, true, false);
+                    let fuse_now = want_fused_unary && !did_unary && leaf_mask != 0;
+                    cost = cost.saturating_add(
+                        self.plan_leaf_cost(false, 1, r_len, next_len, op_len, false),
+                    );
+                    if fuse_now {
+                        did_unary = true;
+                    }
+                }
+                if next_len < MAX_LENGTH && self.has_any_ops(op_len, next_len, false) {
+                    if Self::is_fused_target_len(next_len) {
+                        cost = cost.saturating_add(
+                            self.plan_fused_nonroot_cost_per_item(r_len, next_len, op_len),
+                        );
+                    } else {
+                        let (emit_cost, _) =
+                            self.plan_emit_nonleaf_cost(false, 1, r_len, next_len, op_len);
+                        cost = cost.saturating_add(emit_cost);
+                    }
+                }
+            }
+        }
+        if cur_len + 1 <= MAX_LENGTH && !did_unary {
+            let target_len = cur_len + 1;
+            if Self::is_fused_target_len(target_len) {
+                cost = cost.saturating_add(self.plan_fused_unary_cost_per_item());
+            } else {
+                cost = cost.saturating_add(self.plan_emit_unary_cost(1, target_len));
+            }
+        }
+        if cur_len + 2 <= MAX_LENGTH && !Self::is_leaf_parens(cur_len + 2) {
+            let target_len = cur_len + 2;
+            if Self::is_fused_target_len(target_len) {
+                cost = cost.saturating_add(self.plan_fused_parens_cost_per_item());
+            } else {
+                cost = cost.saturating_add(self.plan_emit_parens_cost(1, target_len));
+            }
+        }
+        cost
+    }
+
     pub(super) fn launch_bin_leaf(
         &self,
         is_root: bool,
@@ -55,6 +450,7 @@ impl GpuSearchContext {
             self.addr_type_for(&[&self.all_cache_out_dims, &o_dims, &self.d_frontier_traces]);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
+        let dirs = if is_root && !both_dirs { 1u64 } else { 2u64 };
         if GPU_BUCKETING && leaf_mask != 0 {
             let flags = pack_kernel_flags(
                 is_root,
@@ -64,45 +460,59 @@ impl GpuSearchContext {
                 self.goal_is_binary,
                 both_dirs,
             );
-            unsafe {
-                k_bin_leaf_fast::launch_unchecked(
-                    &self.client,
-                    Self::grid_1d(outer_count as u64),
-                    dim,
-                    addr,
-                    leaf_mask,
-                    self.unary_all_mask,
-                    self.unary_leaf_mask,
-                    flags,
-                    (outer_lvl_or_len + 1) as u32,
-                    Self::buf::<Num>(&self.all_cache_out_dims),
-                    Self::buf::<Num>(&o_dims),
-                    Self::buf::<u32>(&o_meta),
-                    Self::buf::<u64>(&o_vc),
-                    outer_lvl_or_len as u32,
-                    o_base,
-                    o_stride,
-                    outer_count,
-                    o_gbase,
-                    inner_lvl as u32,
-                    inner.out_dims_base,
-                    inner.count,
-                    Self::buf::<u32>(&inner.meta),
-                    Self::buf::<u64>(&inner.var_counts),
-                    inner.global_id_base,
-                    Self::buf::<Num>(&inner.bkt_out0),
-                    Self::buf::<u64>(&inner.bkt_ranges),
-                    Self::buf::<u64>(&inner.out0_hash),
-                    inner.num_buckets,
-                    inner.out0_hash_mask,
-                    target_len as u32,
-                    Self::buf::<Num>(&self.d_goal),
-                    self.inputs_tensor(),
-                    Self::buf::<u32>(&self.d_frontier_traces),
-                    Self::buf::<u32>(&self.d_trace_bases),
-                    Self::buf::<u32>(&self.d_matches),
-                    Self::buf::<u32>(&self.d_match_count),
+            let units_per_outer = (leaf_mask.count_ones() as u64).saturating_mul(dirs);
+            let chunk = self
+                .progress_chunk_items(units_per_outer, LEAF_FAST_WEIGHT, outer_count)
+                .max(1);
+            let mut outer_start = 0usize;
+            while outer_start < outer_count {
+                let chunk_count = chunk.min(outer_count - outer_start);
+                unsafe {
+                    k_bin_leaf_fast::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(chunk_count as u64),
+                        dim,
+                        addr,
+                        leaf_mask,
+                        self.unary_all_mask,
+                        self.unary_leaf_mask,
+                        flags,
+                        (outer_lvl_or_len + 1) as u32,
+                        Self::buf::<Num>(&self.all_cache_out_dims),
+                        Self::buf::<Num>(&o_dims),
+                        Self::buf::<u32>(&o_meta),
+                        Self::buf::<u64>(&o_vc),
+                        outer_lvl_or_len as u32,
+                        o_base,
+                        o_stride,
+                        chunk_count,
+                        outer_start,
+                        o_gbase,
+                        inner_lvl as u32,
+                        inner.out_dims_base,
+                        inner.count,
+                        Self::buf::<u32>(&inner.meta),
+                        Self::buf::<u64>(&inner.var_counts),
+                        inner.global_id_base,
+                        Self::buf::<Num>(&inner.bkt_out0),
+                        Self::buf::<u64>(&inner.bkt_ranges),
+                        Self::buf::<u64>(&inner.out0_hash),
+                        inner.num_buckets,
+                        inner.out0_hash_mask,
+                        target_len as u32,
+                        Self::buf::<Num>(&self.d_goal),
+                        self.inputs_tensor(),
+                        Self::buf::<u32>(&self.d_frontier_traces),
+                        Self::buf::<u32>(&self.d_trace_bases),
+                        Self::buf::<u32>(&self.d_matches),
+                        Self::buf::<u32>(&self.d_match_count),
+                    );
+                }
+                self.note_progress(
+                    (chunk_count as u64).saturating_mul(units_per_outer),
+                    LEAF_FAST_WEIGHT,
                 );
+                outer_start += chunk_count;
             }
         }
 
@@ -110,105 +520,144 @@ impl GpuSearchContext {
             return;
         }
 
-        let gx = (outer_count as u64)
-            .div_ceil(BLOCK_SIZE as u64)
-            .clamp(1, MAX_GRID_X as u64) as u32;
         let scan_flags = pack_kernel_flags(is_root, swap_oi, false, false, false, both_dirs);
 
         if GPU_BUCKETING {
             let n_bkts = inner.num_scan_buckets;
-            let mut gy = 1u32;
-            let mut bkts_per_y = n_bkts;
-            if (gx as u64) < BSCAN_MIN_GRID_X && n_bkts > BLOCK_SIZE {
-                gy = BSCAN_MAX_GRID_Y.min(n_bkts.div_ceil(BLOCK_SIZE)) as u32;
-                bkts_per_y = n_bkts.div_ceil(gy as usize);
-            }
-
-            let mut rem = bs_mask;
-            while rem != 0 {
-                let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
-                unsafe {
-                    k_bin_leaf_bucket_scan::launch_unchecked(
-                        &self.client,
-                        CubeCount::Static(gx, gy, 1),
-                        dim,
-                        addr,
-                        chunk_mask,
-                        scan_flags,
-                        Self::buf::<Num>(&self.all_cache_out_dims),
-                        Self::buf::<Num>(&o_dims),
-                        Self::buf::<u32>(&o_meta),
-                        Self::buf::<u64>(&o_vc),
-                        outer_lvl_or_len as u32,
-                        o_base,
-                        o_stride,
-                        outer_count,
-                        o_gbase,
-                        inner_lvl as u32,
-                        inner.out_dims_base,
-                        inner.count,
-                        Self::buf::<u32>(&inner.meta),
-                        Self::buf::<u64>(&inner.var_counts),
-                        inner.global_id_base,
-                        Self::buf::<Num>(&inner.scan_bkt_out0),
-                        Self::buf::<u64>(&inner.scan_bkt_ranges),
-                        n_bkts,
-                        bkts_per_y,
-                        target_len as u32,
-                        Self::buf::<Num>(&self.d_goal),
-                        self.inputs_tensor(),
-                        Self::buf::<u32>(&self.d_frontier_traces),
-                        Self::buf::<u32>(&self.d_trace_bases),
-                        Self::buf::<u32>(&self.d_matches),
-                        Self::buf::<u32>(&self.d_match_count),
+            let units_per_outer = (n_bkts as u64)
+                .saturating_mul(bs_mask.count_ones() as u64)
+                .saturating_mul(dirs);
+            let chunk = self
+                .progress_chunk_items(units_per_outer, LEAF_SCAN_WEIGHT, outer_count)
+                .max(1);
+            let mut outer_start = 0usize;
+            while outer_start < outer_count {
+                let chunk_count = chunk.min(outer_count - outer_start);
+                let gx = (chunk_count as u64)
+                    .div_ceil(BLOCK_SIZE as u64)
+                    .clamp(1, MAX_GRID_X as u64) as u32;
+                let mut gy = 1u32;
+                let mut bkts_per_y = n_bkts;
+                if (gx as u64) < BSCAN_MIN_GRID_X && n_bkts > BLOCK_SIZE {
+                    gy = BSCAN_MAX_GRID_Y.min(n_bkts.div_ceil(BLOCK_SIZE)) as u32;
+                    bkts_per_y = n_bkts.div_ceil(gy as usize);
+                }
+                let mut rem = bs_mask;
+                while rem != 0 {
+                    let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
+                    unsafe {
+                        k_bin_leaf_bucket_scan::launch_unchecked(
+                            &self.client,
+                            CubeCount::Static(gx, gy, 1),
+                            dim,
+                            addr,
+                            chunk_mask,
+                            scan_flags,
+                            Self::buf::<Num>(&self.all_cache_out_dims),
+                            Self::buf::<Num>(&o_dims),
+                            Self::buf::<u32>(&o_meta),
+                            Self::buf::<u64>(&o_vc),
+                            outer_lvl_or_len as u32,
+                            o_base,
+                            o_stride,
+                            chunk_count,
+                            outer_start,
+                            o_gbase,
+                            inner_lvl as u32,
+                            inner.out_dims_base,
+                            inner.count,
+                            Self::buf::<u32>(&inner.meta),
+                            Self::buf::<u64>(&inner.var_counts),
+                            inner.global_id_base,
+                            Self::buf::<Num>(&inner.scan_bkt_out0),
+                            Self::buf::<u64>(&inner.scan_bkt_ranges),
+                            n_bkts,
+                            bkts_per_y,
+                            target_len as u32,
+                            Self::buf::<Num>(&self.d_goal),
+                            self.inputs_tensor(),
+                            Self::buf::<u32>(&self.d_frontier_traces),
+                            Self::buf::<u32>(&self.d_trace_bases),
+                            Self::buf::<u32>(&self.d_matches),
+                            Self::buf::<u32>(&self.d_match_count),
+                        );
+                    }
+                    self.note_progress(
+                        (chunk_count as u64)
+                            .saturating_mul(n_bkts as u64)
+                            .saturating_mul(chunk_mask.count_ones() as u64)
+                            .saturating_mul(dirs),
+                        LEAF_SCAN_WEIGHT,
                     );
                 }
+                outer_start += chunk_count;
             }
         } else {
             let inner_cnt = inner.count;
-            let mut gy = 1u32;
-            let mut items_per_y = inner_cnt;
-            if (gx as u64) < BSCAN_MIN_GRID_X && inner_cnt > BLOCK_SIZE {
-                gy = BSCAN_MAX_GRID_Y.min(inner_cnt.div_ceil(BLOCK_SIZE)) as u32;
-                items_per_y = inner_cnt.div_ceil(gy as usize);
-            }
-
-            let mut rem = bs_mask;
-            while rem != 0 {
-                let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
-                unsafe {
-                    k_bin_leaf_flat::launch_unchecked(
-                        &self.client,
-                        CubeCount::Static(gx, gy, 1),
-                        dim,
-                        addr,
-                        chunk_mask,
-                        scan_flags,
-                        Self::buf::<Num>(&self.all_cache_out_dims),
-                        Self::buf::<Num>(&o_dims),
-                        Self::buf::<u32>(&o_meta),
-                        Self::buf::<u64>(&o_vc),
-                        outer_lvl_or_len as u32,
-                        o_base,
-                        o_stride,
-                        outer_count,
-                        o_gbase,
-                        inner_lvl as u32,
-                        inner.out_dims_base,
-                        inner.count,
-                        Self::buf::<u32>(&inner.meta),
-                        Self::buf::<u64>(&inner.var_counts),
-                        inner.global_id_base,
-                        items_per_y,
-                        target_len as u32,
-                        Self::buf::<Num>(&self.d_goal),
-                        self.inputs_tensor(),
-                        Self::buf::<u32>(&self.d_frontier_traces),
-                        Self::buf::<u32>(&self.d_trace_bases),
-                        Self::buf::<u32>(&self.d_matches),
-                        Self::buf::<u32>(&self.d_match_count),
+            let units_per_outer = (inner_cnt as u64)
+                .saturating_mul(bs_mask.count_ones() as u64)
+                .saturating_mul(dirs);
+            let chunk = self
+                .progress_chunk_items(units_per_outer, LEAF_SCAN_WEIGHT, outer_count)
+                .max(1);
+            let mut outer_start = 0usize;
+            while outer_start < outer_count {
+                let chunk_count = chunk.min(outer_count - outer_start);
+                let gx = (chunk_count as u64)
+                    .div_ceil(BLOCK_SIZE as u64)
+                    .clamp(1, MAX_GRID_X as u64) as u32;
+                let mut gy = 1u32;
+                let mut items_per_y = inner_cnt;
+                if (gx as u64) < BSCAN_MIN_GRID_X && inner_cnt > BLOCK_SIZE {
+                    gy = BSCAN_MAX_GRID_Y.min(inner_cnt.div_ceil(BLOCK_SIZE)) as u32;
+                    items_per_y = inner_cnt.div_ceil(gy as usize);
+                }
+                let mut rem = bs_mask;
+                while rem != 0 {
+                    let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
+                    unsafe {
+                        k_bin_leaf_flat::launch_unchecked(
+                            &self.client,
+                            CubeCount::Static(gx, gy, 1),
+                            dim,
+                            addr,
+                            chunk_mask,
+                            scan_flags,
+                            Self::buf::<Num>(&self.all_cache_out_dims),
+                            Self::buf::<Num>(&o_dims),
+                            Self::buf::<u32>(&o_meta),
+                            Self::buf::<u64>(&o_vc),
+                            outer_lvl_or_len as u32,
+                            o_base,
+                            o_stride,
+                            chunk_count,
+                            outer_start,
+                            o_gbase,
+                            inner_lvl as u32,
+                            inner.out_dims_base,
+                            inner.count,
+                            Self::buf::<u32>(&inner.meta),
+                            Self::buf::<u64>(&inner.var_counts),
+                            inner.global_id_base,
+                            items_per_y,
+                            target_len as u32,
+                            Self::buf::<Num>(&self.d_goal),
+                            self.inputs_tensor(),
+                            Self::buf::<u32>(&self.d_frontier_traces),
+                            Self::buf::<u32>(&self.d_trace_bases),
+                            Self::buf::<u32>(&self.d_matches),
+                            Self::buf::<u32>(&self.d_match_count),
+                        );
+                    }
+                    self.note_progress(
+                        (chunk_count as u64)
+                            .saturating_mul(inner_cnt as u64)
+                            .saturating_mul(chunk_mask.count_ones() as u64)
+                            .saturating_mul(dirs),
+                        LEAF_SCAN_WEIGHT,
                     );
                 }
+                outer_start += chunk_count;
             }
         }
     }
@@ -259,6 +708,8 @@ impl GpuSearchContext {
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
         let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary, false);
 
+        let work_per_pair =
+            (op_mask.count_ones() as u64 + self.unary_leaf_mask.count_ones() as u64).max(1);
         let (mut l_pos, mut r_pos) = (0usize, 0usize);
         while l_pos < left_count {
             let (batch_l, batch_r) =
@@ -298,6 +749,12 @@ impl GpuSearchContext {
                     Self::buf::<u32>(&self.d_match_count),
                 );
             }
+            self.note_progress(
+                (batch_l as u64)
+                    .saturating_mul(batch_r as u64)
+                    .saturating_mul(work_per_pair),
+                PRELEAF_WEIGHT,
+            );
             r_pos += batch_r;
             if r_pos >= right.count {
                 r_pos = 0;
@@ -343,6 +800,9 @@ impl GpuSearchContext {
         let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
         let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
         let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
+        let units_per_parent = (right.count as u64)
+            .saturating_mul(op_mask.count_ones().max(1) as u64)
+            .saturating_mul(2);
         unsafe {
             k_fused_bin_nonroot::launch_unchecked(
                 &self.client,
@@ -370,6 +830,7 @@ impl GpuSearchContext {
                 Self::buf::<u32>(&s_meta),
                 Self::buf::<u64>(&s_vc),
                 parent_level as u32,
+                0,
                 s_base,
                 s_stride,
                 parent_count,
@@ -408,6 +869,10 @@ impl GpuSearchContext {
                 Self::buf::<u32>(&self.d_match_count),
             );
         }
+        self.note_progress(
+            (parent_count as u64).saturating_mul(units_per_parent),
+            FUSED_BINARY_WEIGHT,
+        );
     }
 
     pub(super) fn fused_bin_root(
@@ -441,66 +906,93 @@ impl GpuSearchContext {
         let max_op1_bscan = self.op_mask(1, MAX_LENGTH, true, true);
         let max_op2_fast = self.op_mask(2, MAX_LENGTH, true, false);
         let max_op2_bscan = self.op_mask(2, MAX_LENGTH, true, true);
-        unsafe {
-            k_fused_bin_root::launch_unchecked(
-                &self.client,
-                Self::grid_1d(left.count as u64 * right.count as u64),
-                CubeDim::new_1d(BLOCK_SIZE as u32),
-                addr,
-                op_mask,
-                preleaf_fast,
-                preleaf_bscan,
-                preleaf_nonleaf,
-                max_op1_fast,
-                max_op1_bscan,
-                max_op2_fast,
-                max_op2_bscan,
-                self.unary_all_mask,
-                self.unary_leaf_mask,
-                flags,
-                Self::buf::<Num>(&self.all_cache_out_dims),
-                Self::buf::<u64>(&self.d_cache_lvl_info),
-                Self::buf::<u32>(&self.d_hash_bloom),
-                self.bloom_word_mask,
-                Self::buf::<u64>(&self.d_global_hash),
-                self.global_hash_mask,
-                Self::buf::<u32>(&left.meta),
-                Self::buf::<u64>(&left.var_counts),
-                left.out_dims_base,
-                left.count,
-                left.global_id_base,
-                Self::buf::<u32>(&right.meta),
-                Self::buf::<u64>(&right.var_counts),
-                right.out_dims_base,
-                right.count,
-                right.global_id_base,
-                target_len as u32,
-                c1.out_dims_base,
-                c1.count,
-                Self::buf::<u32>(&c1.meta),
-                Self::buf::<u64>(&c1.var_counts),
-                c1.global_id_base,
-                Self::buf::<Num>(&c1.bkt_out0),
-                Self::buf::<u64>(&c1.bkt_ranges),
-                Self::buf::<u64>(&c1.out0_hash),
-                c1.num_buckets,
-                c1.out0_hash_mask,
-                c2.out_dims_base,
-                c2.count,
-                Self::buf::<u32>(&c2.meta),
-                Self::buf::<u64>(&c2.var_counts),
-                c2.global_id_base,
-                Self::buf::<Num>(&c2.bkt_out0),
-                Self::buf::<u64>(&c2.bkt_ranges),
-                Self::buf::<u64>(&c2.out0_hash),
-                c2.num_buckets,
-                c2.out0_hash_mask,
-                Self::buf::<Num>(&self.d_goal),
-                self.inputs_tensor(),
-                Self::buf::<u32>(&self.d_local_trace_bases),
-                Self::buf::<u32>(&self.d_matches),
-                Self::buf::<u32>(&self.d_match_count),
+        // The kernel indexes pairs with `usize`, which matches the address
+        // type; under U32 addressing the product wraps just as the kernel's
+        // own `total` does, so chunk only the pairs it can actually visit.
+        let total_pairs = left.count.saturating_mul(right.count);
+        let total_pairs = if addr == AddressType::U32 {
+            total_pairs & u32::MAX as usize
+        } else {
+            total_pairs
+        };
+        let units_per_pair = (op_mask.count_ones().max(1) as u64).saturating_mul(2);
+        let mut pair_start = 0usize;
+        while pair_start < total_pairs {
+            let remaining = total_pairs - pair_start;
+            let mut pair_count = self
+                .progress_chunk_items(units_per_pair, FUSED_BINARY_WEIGHT, remaining)
+                .max(1);
+            if pair_count < remaining {
+                pair_count = pair_count.max(MIN_FUSED_PAIR_CHUNK.min(remaining));
+            }
+            unsafe {
+                k_fused_bin_root::launch_unchecked(
+                    &self.client,
+                    Self::grid_1d(pair_count as u64),
+                    CubeDim::new_1d(BLOCK_SIZE as u32),
+                    addr,
+                    op_mask,
+                    preleaf_fast,
+                    preleaf_bscan,
+                    preleaf_nonleaf,
+                    max_op1_fast,
+                    max_op1_bscan,
+                    max_op2_fast,
+                    max_op2_bscan,
+                    self.unary_all_mask,
+                    self.unary_leaf_mask,
+                    flags,
+                    Self::buf::<Num>(&self.all_cache_out_dims),
+                    Self::buf::<u64>(&self.d_cache_lvl_info),
+                    Self::buf::<u32>(&self.d_hash_bloom),
+                    self.bloom_word_mask,
+                    Self::buf::<u64>(&self.d_global_hash),
+                    self.global_hash_mask,
+                    Self::buf::<u32>(&left.meta),
+                    Self::buf::<u64>(&left.var_counts),
+                    left.out_dims_base,
+                    left.count,
+                    left.global_id_base,
+                    Self::buf::<u32>(&right.meta),
+                    Self::buf::<u64>(&right.var_counts),
+                    right.out_dims_base,
+                    right.count,
+                    right.global_id_base,
+                    pair_start,
+                    pair_count,
+                    target_len as u32,
+                    c1.out_dims_base,
+                    c1.count,
+                    Self::buf::<u32>(&c1.meta),
+                    Self::buf::<u64>(&c1.var_counts),
+                    c1.global_id_base,
+                    Self::buf::<Num>(&c1.bkt_out0),
+                    Self::buf::<u64>(&c1.bkt_ranges),
+                    Self::buf::<u64>(&c1.out0_hash),
+                    c1.num_buckets,
+                    c1.out0_hash_mask,
+                    c2.out_dims_base,
+                    c2.count,
+                    Self::buf::<u32>(&c2.meta),
+                    Self::buf::<u64>(&c2.var_counts),
+                    c2.global_id_base,
+                    Self::buf::<Num>(&c2.bkt_out0),
+                    Self::buf::<u64>(&c2.bkt_ranges),
+                    Self::buf::<u64>(&c2.out0_hash),
+                    c2.num_buckets,
+                    c2.out0_hash_mask,
+                    Self::buf::<Num>(&self.d_goal),
+                    self.inputs_tensor(),
+                    Self::buf::<u32>(&self.d_local_trace_bases),
+                    Self::buf::<u32>(&self.d_matches),
+                    Self::buf::<u32>(&self.d_match_count),
+                );
+            }
+            self.note_progress(
+                (pair_count as u64).saturating_mul(units_per_pair),
+                FUSED_BINARY_WEIGHT,
             );
+            pair_start += pair_count;
         }
     }
 
@@ -591,6 +1083,10 @@ impl GpuSearchContext {
                 Self::buf::<u32>(&self.d_match_count),
             );
         }
+        self.note_progress(
+            (parent_count as u64).saturating_mul(self.unary_all_mask.count_ones().max(1) as u64),
+            FUSED_UNARY_WEIGHT,
+        );
     }
 
     pub(super) fn fused_parens(&self, parent_level: usize, parent_count: usize, target_len: usize) {
@@ -680,6 +1176,7 @@ impl GpuSearchContext {
                 Self::buf::<u32>(&self.d_match_count),
             );
         }
+        self.note_progress(parent_count as u64, FUSED_PARENS_WEIGHT);
     }
 
     pub(super) fn emit_bin_nonleaf_batched(
@@ -712,9 +1209,10 @@ impl GpuSearchContext {
 
         let max_fanout = n_ops * if is_root { 1 } else { 2 };
         let prune_by_hash = target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL;
+        let batch_limit = MAX_PAIRS_PER_BATCH;
 
         let (mut l_pos, mut r_pos) = (0usize, 0usize);
-        let mut cap_pairs = MAX_PAIRS_PER_BATCH;
+        let mut cap_pairs = batch_limit;
 
         while l_pos < left_count {
             self.ensure_frontier_space(target_len, max_fanout)?;
@@ -728,7 +1226,7 @@ impl GpuSearchContext {
                 ((left_count - l_pos) as u64 - 1) * (r_count as u64) + (r_count - r_pos) as u64;
 
             if safe_pairs >= rem_pairs || safe_pairs >= DIRECT_SAFE_PAIR_MIN {
-                let target_p = safe_pairs.min(MAX_PAIRS_PER_BATCH);
+                let target_p = safe_pairs.min(batch_limit);
                 let (batch_l, batch_r) =
                     Self::next_pair_batch(l_pos, left_count, r_pos, r_count, target_p);
                 let worst_out = batch_l as u64 * batch_r as u64 * max_fanout;
@@ -777,7 +1275,7 @@ impl GpuSearchContext {
                 left_count,
                 r_pos,
                 r_count,
-                cap_pairs.min(MAX_PAIRS_PER_BATCH),
+                cap_pairs.min(batch_limit),
             );
 
             let worst_out = batch_l as u64 * batch_r as u64 * max_fanout;
@@ -831,8 +1329,7 @@ impl GpuSearchContext {
                         fl.h_upper += cand_count as u64;
                         fl.exact = false;
                         let scale = (free_slots as f64 / cand_count as f64) * BATCH_SCALE_FIT;
-                        cap_pairs =
-                            ((total_pairs as f64 * scale) as u64).clamp(1, MAX_PAIRS_PER_BATCH);
+                        cap_pairs = ((total_pairs as f64 * scale) as u64).clamp(1, batch_limit);
                         break;
                     }
 
@@ -923,6 +1420,12 @@ impl GpuSearchContext {
                 Self::buf::<u32>(&self.d_cand_count),
             );
         }
+        self.note_progress(
+            (batch_l as u64)
+                .saturating_mul(batch_r as u64)
+                .saturating_mul(op_mask.count_ones() as u64),
+            EMIT_NONLEAF_WEIGHT,
+        );
         self.read_u32(&self.d_cand_count)
     }
 
@@ -953,7 +1456,6 @@ impl GpuSearchContext {
         let cube_count = Self::grid_1d(batch_l as u64 * batch_r as u64);
         let cube_dim = CubeDim::new_1d(BLOCK_SIZE as u32);
         let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false, false);
-
         let mut rem = op_mask;
         while rem != 0 {
             let chunk_mask = next_mask_chunk(&mut rem, MASK_CHUNK_BITS);
@@ -1002,6 +1504,13 @@ impl GpuSearchContext {
                     Self::buf::<u32>(&self.d_match_count),
                 );
             }
+            let work = (batch_l as u64)
+                .saturating_mul(batch_r as u64)
+                .saturating_mul(chunk_mask.count_ones() as u64);
+            if is_root {
+                self.note_root_emit_work(work);
+            }
+            self.note_progress(work, EMIT_NONLEAF_WEIGHT);
         }
     }
 
@@ -1027,32 +1536,46 @@ impl GpuSearchContext {
                 self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
             let flags =
                 pack_kernel_flags(is_root, false, two_step, false, self.goal_is_binary, false);
-            unsafe {
-                k_unary_leaf::launch_unchecked(
-                    &self.client,
-                    Self::grid_1d(src_count as u64),
-                    CubeDim::new_1d(BLOCK_SIZE as u32),
-                    addr,
-                    self.unary_all_mask,
-                    self.unary_leaf_mask,
-                    flags,
-                    Self::buf::<Num>(&self.all_cache_out_dims),
-                    Self::buf::<Num>(&s_dims),
-                    Self::buf::<u32>(&s_meta),
-                    Self::buf::<u64>(&s_vc),
-                    src_lvl_or_len as u32,
-                    s_base,
-                    s_stride,
-                    src_count,
-                    s_gbase,
-                    target_len as u32,
-                    Self::buf::<Num>(&self.d_goal),
-                    self.inputs_tensor(),
-                    Self::buf::<u32>(&self.d_frontier_traces),
-                    Self::buf::<u32>(&self.d_trace_bases),
-                    Self::buf::<u32>(&self.d_matches),
-                    Self::buf::<u32>(&self.d_match_count),
+            let units_per_src = self.unary_leaf_mask.count_ones() as u64;
+            let chunk = self
+                .progress_chunk_items(units_per_src, EMIT_UNARY_WEIGHT, src_count)
+                .max(1);
+            let mut src_start = 0usize;
+            while src_start < src_count {
+                let chunk_count = chunk.min(src_count - src_start);
+                unsafe {
+                    k_unary_leaf::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(chunk_count as u64),
+                        CubeDim::new_1d(BLOCK_SIZE as u32),
+                        addr,
+                        self.unary_all_mask,
+                        self.unary_leaf_mask,
+                        flags,
+                        Self::buf::<Num>(&self.all_cache_out_dims),
+                        Self::buf::<Num>(&s_dims),
+                        Self::buf::<u32>(&s_meta),
+                        Self::buf::<u64>(&s_vc),
+                        src_lvl_or_len as u32,
+                        s_base,
+                        s_stride,
+                        src_start,
+                        chunk_count,
+                        s_gbase,
+                        target_len as u32,
+                        Self::buf::<Num>(&self.d_goal),
+                        self.inputs_tensor(),
+                        Self::buf::<u32>(&self.d_frontier_traces),
+                        Self::buf::<u32>(&self.d_trace_bases),
+                        Self::buf::<u32>(&self.d_matches),
+                        Self::buf::<u32>(&self.d_match_count),
+                    );
+                }
+                self.note_progress(
+                    (chunk_count as u64).saturating_mul(units_per_src),
+                    EMIT_UNARY_WEIGHT,
                 );
+                src_start += chunk_count;
             }
             return Ok(());
         }
@@ -1093,31 +1616,41 @@ impl GpuSearchContext {
             let addr =
                 self.addr_type_for(&[&self.all_cache_out_dims, &s_dims, &self.d_frontier_traces]);
             let flags = pack_kernel_flags(is_root, false, false, false, self.goal_is_binary, false);
-            unsafe {
-                k_parens_unary_leaf::launch_unchecked(
-                    &self.client,
-                    Self::grid_1d(src_count as u64),
-                    CubeDim::new_1d(BLOCK_SIZE as u32),
-                    addr,
-                    self.unary_leaf_mask,
-                    flags,
-                    Self::buf::<Num>(&self.all_cache_out_dims),
-                    Self::buf::<Num>(&s_dims),
-                    Self::buf::<u32>(&s_meta),
-                    Self::buf::<u64>(&s_vc),
-                    src_lvl_or_len as u32,
-                    s_base,
-                    s_stride,
-                    src_count,
-                    s_gbase,
-                    target_len as u32,
-                    Self::buf::<Num>(&self.d_goal),
-                    self.inputs_tensor(),
-                    Self::buf::<u32>(&self.d_frontier_traces),
-                    Self::buf::<u32>(&self.d_trace_bases),
-                    Self::buf::<u32>(&self.d_matches),
-                    Self::buf::<u32>(&self.d_match_count),
-                );
+            let chunk = self
+                .progress_chunk_items(1, EMIT_UNARY_WEIGHT, src_count)
+                .max(1);
+            let mut src_start = 0usize;
+            while src_start < src_count {
+                let chunk_count = chunk.min(src_count - src_start);
+                unsafe {
+                    k_parens_unary_leaf::launch_unchecked(
+                        &self.client,
+                        Self::grid_1d(chunk_count as u64),
+                        CubeDim::new_1d(BLOCK_SIZE as u32),
+                        addr,
+                        self.unary_leaf_mask,
+                        flags,
+                        Self::buf::<Num>(&self.all_cache_out_dims),
+                        Self::buf::<Num>(&s_dims),
+                        Self::buf::<u32>(&s_meta),
+                        Self::buf::<u64>(&s_vc),
+                        src_lvl_or_len as u32,
+                        s_base,
+                        s_stride,
+                        src_start,
+                        chunk_count,
+                        s_gbase,
+                        target_len as u32,
+                        Self::buf::<Num>(&self.d_goal),
+                        self.inputs_tensor(),
+                        Self::buf::<u32>(&self.d_frontier_traces),
+                        Self::buf::<u32>(&self.d_trace_bases),
+                        Self::buf::<u32>(&self.d_matches),
+                        Self::buf::<u32>(&self.d_match_count),
+                    );
+                }
+                self.note_progress(chunk_count as u64, EMIT_UNARY_WEIGHT);
+                src_start += chunk_count;
             }
             return Ok(());
         }
@@ -1163,6 +1696,7 @@ impl GpuSearchContext {
         let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false, false);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
+        let batch_limit = src_count.max(1);
         let mut pos = 0usize;
         while pos < src_count {
             self.ensure_frontier_space(target_len, fanout)?;
@@ -1170,7 +1704,10 @@ impl GpuSearchContext {
                 let dst = self.frontiers[target_len].as_ref().unwrap();
                 dst.cap as u64 - dst.h_upper
             };
-            let batch = (src_count - pos).min((free_slots / fanout).max(1) as usize);
+            let batch = (src_count - pos)
+                .min((free_slots / fanout).max(1) as usize)
+                .min(batch_limit)
+                .max(1);
             let dst = self.frontiers[target_len].as_ref().unwrap();
             let addr = self.addr_type_for(&[
                 &self.all_cache_out_dims,
@@ -1256,6 +1793,7 @@ impl GpuSearchContext {
                     );
                 }
             }
+            self.note_progress((batch as u64).saturating_mul(fanout), EMIT_FRONTIER_WEIGHT);
             let fl = self.frontiers[target_len].as_mut().unwrap();
             fl.h_upper += batch as u64 * fanout;
             fl.exact = false;
@@ -1412,6 +1950,7 @@ impl GpuSearchContext {
                     Self::buf::<u32>(&self.d_dedupe_slots),
                 );
             }
+            self.note_progress((table_len + slice_len) as u64, DEDUPE_WEIGHT);
 
             let mut start = slice_start;
             while start < slice_end {
@@ -1448,6 +1987,7 @@ impl GpuSearchContext {
                         Self::buf::<u32>(&self.d_dedupe_out),
                     );
                 }
+                self.note_progress(chunk_len as u64, DEDUPE_WEIGHT);
                 let survivors = self.read_u32(&self.d_dedupe_out)? as usize;
                 unsafe {
                     // Grid by survivors: the store loop is grid-stride

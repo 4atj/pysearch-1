@@ -1,4 +1,5 @@
 use super::*;
+use crate::progress;
 
 // -----------------------------------------------------------------------------
 // PER-LEVEL BUCKET & HASH INDEX (Accelerates exact-goal CPU leaf matching)
@@ -122,6 +123,7 @@ fn save_bucket(
     if bucket.is_empty() {
         return;
     }
+    let _rec = progress::recursion_guard();
     for expr in bucket.iter() {
         let uses_required_vars = expr
             .var_count
@@ -130,7 +132,7 @@ fn save_bucket(
             .all(|(&c, i)| c >= i.min_uses);
 
         if uses_required_vars && Matcher::match_all(expr) {
-            println!("{expr}");
+            progress::println_match(format_args!("{expr}"));
         }
     }
 
@@ -192,6 +194,9 @@ fn save_bucket(
                 out0,
                 true,
             );
+            progress::advance_work(
+                (bucket.len() as u64).saturating_mul(UNARY_OPERATORS.len() as u64),
+            );
         }
         if !is_leaf_expr(OP_INDEX_PARENS, n + 2) {
             find_parens_expressions_bucketed(
@@ -203,6 +208,7 @@ fn save_bucket(
                 bucket,
                 out0,
             );
+            progress::advance_work(bucket.len() as u64);
         }
         bucket.clear();
     } else {
@@ -250,7 +256,7 @@ fn find_binary_operators_bucketed_leaf<Op: BinaryOpSpec, const IS_BWD: bool>(
             if can_apply_bin::<Op>(el, er) {
                 if const { MatcherConfig::MATCH_1BY1 } {
                     if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
-                        println!("{el}{op_idx}{er}");
+                        progress::println_match(format_args!("{el}{op_idx}{er}"));
                     }
                 } else if let Some(output) = vec_apply_bin::<Op>(el.output.clone(), &er.output) {
                     let uses_required_vars = var_count
@@ -260,7 +266,7 @@ fn find_binary_operators_bucketed_leaf<Op: BinaryOpSpec, const IS_BWD: bool>(
                     if uses_required_vars {
                         let expr = Expr::bin(el.into(), er.into(), op_idx, var_count, output);
                         if Matcher::match_all(&expr) {
-                            println!("{expr}");
+                            progress::println_match(format_args!("{expr}"));
                         }
                     }
                 }
@@ -338,6 +344,8 @@ fn run_bucketed_leaf_dir<Op: BinaryOpSpec, const IS_BWD: bool>(
     }
 }
 
+const PROGRESS_WORK_CHUNK: u64 = 4096;
+
 #[inline]
 fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
     cn: &mut Vec<Expr>,
@@ -354,8 +362,14 @@ fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
 ) {
     let op_def = const { BinaryOp::of::<Op>() };
     let max_bucket_size = MatcherConfig::MAX_BUCKET_SIZE.unwrap();
+    let mut pending = 0u64;
     for el in bucket_left {
         for er in bucket_right {
+            pending += 1;
+            if pending >= PROGRESS_WORK_CHUNK {
+                progress::advance_work(pending);
+                pending = 0;
+            }
             if el.is_literal() && er.is_literal() {
                 continue;
             }
@@ -365,17 +379,24 @@ fn find_binary_operators_bucketed<Op: BinaryOpSpec>(
             if can_apply_bin::<Op>(el, er) {
                 if check_match {
                     if Matcher::match_binary_1by1(el, er, op_idx, &op_def) {
-                        println!("{el}{op_idx}{er}");
+                        progress::println_match(format_args!("{el}{op_idx}{er}"));
                     }
                 } else if let Some(output) = vec_apply_bin::<Op>(el.output.clone(), &er.output) {
                     new_bucket.push(Expr::bin(el.into(), er.into(), op_idx, var_count, output));
 
                     if new_bucket.len() == max_bucket_size {
+                        if pending > 0 {
+                            progress::advance_work(pending);
+                            pending = 0;
+                        }
                         save_bucket(cn, new_bucket, out0, n, cache, cache_indices, hashset_cache);
                     }
                 }
             }
         }
+    }
+    if pending > 0 {
+        progress::advance_work(pending);
     }
     if !new_bucket.is_empty() {
         save_bucket(cn, new_bucket, out0, n, cache, cache_indices, hashset_cache);
@@ -425,8 +446,10 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
 
     let is_leaf = is_leaf_expr(op_idx, n);
     let check_match = MatcherConfig::MATCH_1BY1 && is_leaf;
+    let pair_units = (bucket.len() as u64).saturating_mul(other_slice.len() as u64);
 
     if can_apply_left {
+        let mut searched = false;
         if let Some(new_out0) = apply_bin_::<Op>(out0, out0_other) {
             if !is_leaf || Matcher::new().match_one(0, new_out0) {
                 find_binary_operators_bucketed::<Op>(
@@ -442,11 +465,18 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
                     op_idx,
                     check_match,
                 );
+                searched = true;
             }
         }
+        if !searched {
+            progress::advance_work(pair_units);
+        }
+    } else {
+        progress::advance_work(pair_units);
     }
 
     if can_apply_right {
+        let mut searched = false;
         if let Some(new_out0) = apply_bin_::<Op>(out0_other, out0) {
             if !is_leaf || Matcher::new().match_one(0, new_out0) {
                 find_binary_operators_bucketed::<Op>(
@@ -462,7 +492,11 @@ fn visit_bucketed_nonleaf_binary_op<const BI_DIRECTIONAL: bool, Op: BinaryOpSpec
                     op_idx,
                     check_match,
                 );
+                searched = true;
             }
+        }
+        if !searched {
+            progress::advance_work(pair_units);
         }
     }
 }
@@ -520,11 +554,13 @@ macro_rules! gen_bucketed_bin {
                                 run_bucketed_leaf_dir::<$Op, false>(
                                     bucket, out0, cache_level, level_idx, n, op_idx,
                                 );
+                                progress::advance_work(bucket.len() as u64);
                             }
                             if can_apply_right {
                                 run_bucketed_leaf_dir::<$Op, true>(
                                     bucket, out0, cache_level, level_idx, n, op_idx,
                                 );
+                                progress::advance_work(bucket.len() as u64);
                             }
                         }
                     }
@@ -701,7 +737,7 @@ fn visit_bucketed_unary_op<Op: UnaryOpSpec>(
             if ok {
                 if check_match {
                     if Matcher::match_unary_1by1(er, op_idx, &op_def) {
-                        println!("{op_idx}{er}");
+                        progress::println_match(format_args!("{op_idx}{er}"));
                     }
                 } else {
                     new_bucket.push(Expr::unary(

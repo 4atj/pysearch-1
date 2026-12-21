@@ -50,6 +50,26 @@ pub fn is_leaf_expr(op_idx: OpIndex, length: usize) -> bool {
         || length == MAX_LENGTH - 1 && (UNARY_OPERATORS.len() == 0 || op_idx.prec() < UnaryOp::PREC)
 }
 
+/// Count `(leaf, nonleaf)` binary operators of `op_len` that can be tried at
+/// `length`. Binary-only leaf ops are skipped for a discrete goal.
+pub fn binary_op_work_counts(length: usize, op_len: usize) -> (u64, u64) {
+    let mut leaf = 0u64;
+    let mut nonleaf = 0u64;
+    for (i, op) in BINARY_OPERATORS.iter().enumerate() {
+        if op.name.len() != op_len {
+            continue;
+        }
+        if is_leaf_expr(OP_BINARY_INDEX_TABLE[i], length) {
+            if !(MatcherConfig::EXACT_GOAL && !GOAL_IS_BINARY && BINARY_OP_META[i].is_binary_only) {
+                leaf += 1;
+            }
+        } else {
+            nonleaf += 1;
+        }
+    }
+    (leaf, nonleaf)
+}
+
 /// Iterate the `(bucket, output[0])` pairs of a cache level. Each bucket is a
 /// slice of `exprs` whose first output value equals `output[0]`.
 #[inline(always)]

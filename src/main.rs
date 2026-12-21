@@ -3,6 +3,7 @@ mod expr;
 mod gpu;
 mod matcher;
 mod operator;
+mod progress;
 mod search;
 mod vec;
 
@@ -14,6 +15,7 @@ use expr::Expr;
 use gpu::{check_gpu_supported, GpuSearchContext};
 use operator::MIN_BINARY_OP_LEN;
 use params::*;
+use progress::ProgressReporter;
 #[cfg(feature = "gpu")]
 use search::{add_to_cache, find_variables_and_literals};
 use search::{
@@ -196,12 +198,15 @@ fn main() {
     let mut gpu_ctx: Option<GpuSearchContext> = None;
 
     for n in 1..=MAX_LENGTH {
-        match n {
-            0..=MAX_CACHE_LENGTH | MAX_LENGTH => println!("Finding length {n}..."),
-            _ => println!("Finding length {n}-{MAX_LENGTH}..."),
-        }
+        let stage_label = match n {
+            0..=MAX_CACHE_LENGTH | MAX_LENGTH => format!("Finding length {n}"),
+            _ => format!("Finding length {n}-{MAX_LENGTH}"),
+        };
+        println!("{stage_label}...");
 
         let layer_start = Instant::now();
+        let cpu_stage = n <= MAX_CACHE_LENGTH || !cfg!(feature = "gpu");
+        let mut stage_reporter = cpu_stage.then(|| ProgressReporter::start(&stage_label));
 
         if n <= MAX_CACHE_LENGTH {
             run_cpu_level(&mut cache, &mut hashset_cache, n);
@@ -212,7 +217,7 @@ fn main() {
                     eprintln!("GPU context was not initialized");
                     std::process::exit(1);
                 });
-                if let Err(err) = ctx.search_root_len(&cache, n) {
+                if let Err(err) = ctx.search_root_len(&cache, n, &stage_label) {
                     eprintln!("GPU search failed at length {n}: {err}");
                     std::process::exit(1);
                 }
@@ -233,24 +238,34 @@ fn main() {
             #[cfg(not(feature = "gpu"))]
             run_cpu_level(&mut cache, &mut hashset_cache, n);
         }
+        if let Some(reporter) = stage_reporter.as_mut() {
+            reporter.finish();
+        }
 
         let count = cache[n].exprs.len();
         total_count += count;
         let time = layer_start.elapsed();
-        println!("Cached {count} expressions in {time:?}");
+        println!("{}", progress::format_summary("Cached", count, time));
 
         let total_time = start.elapsed();
-        println!("Total: {total_count} expressions in {total_time:?}\n");
+        println!(
+            "{}\n",
+            progress::format_summary("Total", total_count, total_time)
+        );
 
         if ENABLE_INVERSE_SEARCH && n == MAX_CACHE_LENGTH {
-            println!(
-                "Finding length {n}-{} with invertible operators...",
-                2 * n + 1
-            );
+            let inverse_label =
+                format!("Finding length {n}-{} with invertible operators", 2 * n + 1);
+            println!("{inverse_label}...");
             let inverse_start = Instant::now();
+            let mut inverse_reporter = ProgressReporter::start(&inverse_label);
             find_expressions_inverse(&cache, &hashset_cache);
+            inverse_reporter.finish();
             let time = inverse_start.elapsed();
-            println!("Explored expressions with invertible operators in {time:?}\n");
+            println!(
+                "Explored expressions with invertible operators in {}\n",
+                progress::format_summary_duration(time)
+            );
         }
 
         #[cfg(feature = "gpu")]
