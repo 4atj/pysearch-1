@@ -1,4 +1,4 @@
-use crate::params::{Num, GOAL};
+use crate::params::{Num, GOAL, MAX_LENGTH};
 use crate::{
     expr::Expr,
     operator::{BinaryOp, OpIndex, UnaryOp},
@@ -40,6 +40,12 @@ pub trait Match: Sized {
     /// (`single.rs`) and GPU (`k_bin_leaf_flat`) scan expressions without buckets.
     const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
 
+    /// Highest length at which `output_has_conflict` prunes (0 disables).
+    /// The default GPU check is O(GOAL.len()^2) per emission, and high
+    /// frontier levels emit many candidates, so stop a few levels below
+    /// `MAX_LENGTH`.
+    const MAX_CONFLICT_LENGTH: usize = MAX_LENGTH.saturating_sub(4);
+
     fn new() -> Self;
 
     fn match_one(&mut self, index: usize, output: Num) -> bool {
@@ -47,7 +53,8 @@ pub trait Match: Sized {
     }
 
     /// Called after `match_one` returns `true` for all outputs.
-    /// If using GPU acceleration, also implement `GpuMatcher::match_final` in `src/params.rs`.
+    /// If using GPU acceleration, also implement `GpuMatcher::match_final` and
+    /// `GpuMatcher::output_has_conflict` in `src/params.rs`.
     fn match_final(self, _el: Option<&Expr>, _er: &Expr, _op: OpIndex) -> bool {
         true
     }

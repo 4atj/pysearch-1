@@ -50,6 +50,18 @@ pub const ERR_VAL: Num = match ERROR_VALUE {
     Some(v) => v,
     None => 0,
 };
+pub const HAS_UNLIMITED_VAR: bool = has_unlimited_var();
+
+const fn has_unlimited_var() -> bool {
+    let mut i = 0usize;
+    while i < INPUTS.len() {
+        if INPUTS[i].max_uses == u8::MAX {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 pub const BLOCK_SIZE: usize = 64;
 const _: () = assert!(BLOCK_SIZE >= 32 && BLOCK_SIZE <= 1024 && BLOCK_SIZE.is_power_of_two());
@@ -568,6 +580,25 @@ pub fn gpu_uses_required_vars(vc: u64) -> bool {
             let c = u32::cast_from((vc >> shift) & 0xFFu64);
             let m = u32::cast_from((comptime!(MIN_USES_PACKED) >> shift) & 0xFFu64);
             if c < m {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+#[cube]
+pub fn gpu_all_max_uses(vc: u64) -> bool {
+    let mut ok = true;
+    if comptime!(SINGLE_VAR) {
+        ok = vc == comptime!(MAX_USES_PACKED);
+    } else {
+        #[unroll]
+        for i in 0usize..comptime!(NUM_INPUTS) {
+            let shift = u64::cast_from(i) * 8u64;
+            let c = u32::cast_from((vc >> shift) & 0xFFu64);
+            let mx = u32::cast_from((comptime!(MAX_USES_PACKED) >> shift) & 0xFFu64);
+            if c != mx {
                 ok = false;
             }
         }

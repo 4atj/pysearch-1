@@ -141,7 +141,7 @@ fn save_bucket(
 
     if n <= MAX_LENGTH - 3 {
         bucket.retain(|expr| {
-            if n <= MAX_CACHE_LENGTH && !HAS_UNLIMITED_VAR {
+            if n <= Matcher::MAX_CONFLICT_LENGTH && n <= MAX_CACHE_LENGTH && !HAS_UNLIMITED_VAR {
                 let cant_use_more_vars = expr
                     .var_count
                     .iter()

@@ -1395,6 +1395,7 @@ fn nonleaf_emit_passes(
                     dst_count,
                     frontier_traces,
                     dst_trace_base,
+                    goal,
                 );
             }
         }

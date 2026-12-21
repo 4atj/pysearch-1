@@ -85,6 +85,27 @@ impl GpuMatcher {
         ok
     }
 
+    pub fn output_has_conflict(&mut self, output: &mut Array<Num>, goal: &[Num]) -> bool {
+        // GPU port of the default `Match::output_has_conflict`: conflict when
+        // two dims produce the same output value but have different goals.
+        // Pairwise scan; early-exits on the first conflicting pair.
+        let mut conflict = false;
+        let mut i = 0usize;
+        while i < comptime!(GOAL.len()) && !conflict {
+            let oi = output[i];
+            let gi = goal[i];
+            let mut j = i + 1usize;
+            while j < comptime!(GOAL.len()) && !conflict {
+                if oi == output[j] && gi != goal[j] {
+                    conflict = true;
+                }
+                j += 1usize;
+            }
+            i += 1usize;
+        }
+        conflict
+    }
+
     pub fn match_final(
         &mut self,
         _has_left: bool,
@@ -100,6 +121,10 @@ impl GpuMatcher {
     }
 }
 
+// Problem/search configuration shared by all matchers. Matcher-dependent
+// strategy/pruning constants (`EXACT_GOAL`, `MATCH_1BY1`, `MAX_BUCKET_SIZE`,
+// `MAX_CONFLICT_LENGTH`) live on the `Match` trait; constants here are `pub`
+// so sibling modules can import them.
 pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
 pub const MAX_LENGTH: usize = 14;

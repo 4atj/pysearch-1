@@ -575,6 +575,7 @@ fn unary_emit_op(
             dst_count,
             frontier_traces,
             dst_trace_base,
+            goal,
         );
     }
 }
@@ -1406,6 +1407,7 @@ pub fn k_parens_emit(
                 dst_count,
                 frontier_traces,
                 dst_trace_base,
+                goal,
             );
         }
         tid += grid_stride;

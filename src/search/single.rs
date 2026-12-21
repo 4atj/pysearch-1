@@ -27,7 +27,10 @@ fn save(cn: &mut Vec<Expr>, expr: Expr, n: usize, cache: &Cache, hashset_cache: 
             .zip(INPUTS.iter())
             .all(|(&c, i)| c == i.max_uses);
 
-    if cant_use_more_vars && Matcher::output_has_conflict(&expr.output) {
+    if n <= Matcher::MAX_CONFLICT_LENGTH
+        && cant_use_more_vars
+        && Matcher::output_has_conflict(&expr.output)
+    {
         return;
     }
 

@@ -716,6 +716,7 @@ pub(super) fn emit_to_frontier(
     dst_count: &[Atomic<u32>],
     frontier_traces: &mut [u32],
     dst_trace_base: usize,
+    goal: &[Num],
 ) {
     let mut should_push = true;
     if prune_by_hash {
@@ -730,6 +731,18 @@ pub(super) fn emit_to_frontier(
             cache_lvl_info,
         ) {
             should_push = false;
+        }
+    }
+    if should_push {
+        if comptime!(!HAS_UNLIMITED_VAR) {
+            if target_len <= comptime!(Matcher::MAX_CONFLICT_LENGTH as u32) {
+                if gpu_all_max_uses(new_vc) {
+                    let mut matcher = GpuMatcher::new();
+                    if matcher.output_has_conflict(out_buf, goal) {
+                        should_push = false;
+                    }
+                }
+            }
         }
     }
     if should_push {
