@@ -29,7 +29,8 @@ Invalid inputs and thresholds fail fast in `validate_input` (`src/main.rs`).
   - Lengths `MAX_CACHE_LENGTH + 1 ..= MAX_LENGTH` are searched without caching full expression trees.
   - Defaults: `MAX_LENGTH = 14`, `MAX_CACHE_LENGTH = 7` (`MAX_LENGTH - 7`, recommended for GPU). Recommended for CPU: `MAX_LENGTH - 5`.
 - **`FRONTIER_DEDUPE_MAX_LVL`**: Highest GPU frontier level deduplicated at flush entry (default `MAX_LENGTH - 4`). Raise to dedupe more levels or lower to save dedupe time.
-- **`GLOBAL_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash on CPU and GPU (default `MAX_LENGTH - 2` for CPU builds, `MAX_LENGTH - 3` when GPU support is compiled). Raise to prune more or lower if hash lookups cost more than they save.
+- **`GLOBAL_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash in unbucketed CPU search and on GPU (default `MAX_LENGTH - 2` for CPU builds, `MAX_LENGTH - 3` when GPU support is compiled). Raise to prune more or lower if hash lookups cost more than they save.
+- **`BUCKETED_HASH_DEDUPE_MAX_LVL`**: Highest length pruned against the cached-output hash in bucketed CPU search (default `MAX_LENGTH - 3`; lower if bucket hash lookups cost more than they prune).
 - **`MIN_FUSED_LVL`**: Lowest GPU level handled by the fused tail (default `MAX_LENGTH - 1` skips fusion; use `MAX_LENGTH - 2` to fuse the final frame or `MAX_LENGTH - 3` to fuse both final frames, requiring lower `FRONTIER_DEDUPE_MAX_LVL`).
 - **`MIN_MULTITHREAD_LENGTH`**: Length at which CPU search switches to Rayon parallelism (default `MAX_CACHE_LENGTH + 1`; lower to parallelize earlier, raise if overhead dominates, or set above `MAX_LENGTH` to stay single-threaded).
 - **`LITERALS` / `MAX_LITERAL`**: Explicit literals plus all integers `1..=MAX_LITERAL`; larger ranges provide bigger constants at the cost of more literal candidates.

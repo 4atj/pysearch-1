@@ -41,14 +41,14 @@ impl MatcherConfig {
     /// materializes outputs and calls `match_all` directly.
     pub const MATCH_1BY1: bool = true;
 
-    /// `output[0]` bucket cap (`Some(1024)` default; minimum `32`). Lower toward
-    /// `32` for faster bucket scans; raise to reduce bucket metadata. `None`
-    /// disables bucketing and out0 hashing when `EXACT_GOAL` is set.
+    /// `output[0]` bucket cap (minimum `32`). Lower toward `32` for faster bucket
+    /// scans; raise to reduce bucket metadata. `None` disables bucketing and
+    /// out0 hashing when `EXACT_GOAL` is set.
     pub const MAX_BUCKET_SIZE: Option<usize> = Some(1024);
 
-    /// Apply `output_has_conflict` pruning at lengths `<=` this (defaults to
-    /// `MAX_LENGTH - 4` on GPU and `MAX_LENGTH - 2` on CPU). Raise to prune more
-    /// lengths or lower if the pairwise conflict check costs more than it prunes.
+    /// Apply `output_has_conflict` pruning at lengths `<=` this. Raise to prune
+    /// more lengths or lower if the pairwise conflict check costs more than it
+    /// prunes.
     pub const MAX_CONFLICT_LENGTH: usize = if cfg!(feature = "gpu") {
         MAX_LENGTH.saturating_sub(4)
     } else {
@@ -170,34 +170,36 @@ pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
 pub const MAX_LENGTH: usize = 14;
 /// Lengths `1..=MAX_CACHE_LENGTH` are cached; must satisfy
-/// `1 <= MAX_CACHE_LENGTH < MAX_LENGTH`. Defaults to `MAX_LENGTH - 7`
-/// (recommended for GPU); `MAX_LENGTH - 5` is recommended for CPU.
+/// `1 <= MAX_CACHE_LENGTH < MAX_LENGTH`. Recommended `MAX_LENGTH - 7` for GPU
+/// and `MAX_LENGTH - 5` for CPU.
 pub const MAX_CACHE_LENGTH: usize = 7;
-/// Deduplicate GPU frontier levels `<=` this at flush entry (default
-/// `MAX_LENGTH - 4`). Raise to dedupe more levels or lower to save dedupe time.
+/// Deduplicate GPU frontier levels `<=` this at flush entry. Raise to dedupe
+/// more levels or lower to save dedupe time.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub const FRONTIER_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(4);
-/// Prune against the cached-output hash at target lengths `<=` this. Defaults
-/// to `MAX_LENGTH - 2` on CPU and `MAX_LENGTH - 3` with GPU compiled; raise to
-/// prune more levels or lower if hash lookups cost more than they save.
+/// Prune against the cached-output hash in unbucketed CPU search and on GPU at
+/// lengths `<=` this. Raise to prune more or lower if hash lookups cost more.
 pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = if cfg!(feature = "gpu") {
     MAX_LENGTH.saturating_sub(3)
 } else {
     MAX_LENGTH.saturating_sub(2)
 };
-/// Lowest GPU level handled by the fused tail. Default `MAX_LENGTH - 1` skips
-/// fusion; use `MAX_LENGTH - 2` to fuse the last frame or `MAX_LENGTH - 3` for
-/// both final frames (with a lower `FRONTIER_DEDUPE_MAX_LVL`).
+/// Prune against the cached-output hash in bucketed CPU search at lengths `<=`
+/// this. Lower if bucket hash lookups cost more than they save.
+pub const BUCKETED_HASH_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
+/// Lowest GPU level handled by the fused tail. `MAX_LENGTH - 1` skips fusion;
+/// use `MAX_LENGTH - 2` to fuse the last frame or `MAX_LENGTH - 3` for both
+/// final frames (with a lower `FRONTIER_DEDUPE_MAX_LVL`).
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-pub const MIN_FUSED_LVL: usize = MAX_LENGTH.saturating_sub(1);
-/// CPU lengths `>=` this use Rayon (default `MAX_CACHE_LENGTH + 1`). Lower to
-/// parallelize earlier, raise if thread overhead dominates small levels, or set
-/// above `MAX_LENGTH` to stay single-threaded.
+pub const MIN_FUSED_LVL: usize = MAX_LENGTH.saturating_sub(2);
+/// CPU lengths `>=` this use Rayon. Lower to parallelize earlier, raise if
+/// thread overhead dominates small levels, or set above `MAX_LENGTH` to stay
+/// single-threaded.
 pub const MIN_MULTITHREAD_LENGTH: usize = MAX_CACHE_LENGTH + 1;
 pub const LITERALS: &[Num] = &[];
 /// Include all numbers in `1..=MAX_LITERAL` in addition to `LITERALS`. Larger
 /// ranges provide bigger constants at the cost of more literal candidates.
-pub const MAX_LITERAL: Num = 99;
+pub const MAX_LITERAL: Num = 999;
 
 crate::define_binary_operators! {
     OpOr,

@@ -40,6 +40,10 @@ fn validate_input() {
         "GLOBAL_HASH_DEDUPE_MAX_LVL ({GLOBAL_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
     );
     assert!(
+        BUCKETED_HASH_DEDUPE_MAX_LVL <= MAX_LENGTH,
+        "BUCKETED_HASH_DEDUPE_MAX_LVL ({BUCKETED_HASH_DEDUPE_MAX_LVL}) must be at most MAX_LENGTH ({MAX_LENGTH})"
+    );
+    assert!(
         MatcherConfig::MAX_CONFLICT_LENGTH <= MAX_LENGTH,
         "MatcherConfig::MAX_CONFLICT_LENGTH ({}) must be at most MAX_LENGTH ({MAX_LENGTH})",
         MatcherConfig::MAX_CONFLICT_LENGTH

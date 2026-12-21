@@ -141,7 +141,7 @@ fn save_bucket(
 
     let check_conflict =
         n <= MatcherConfig::MAX_CONFLICT_LENGTH && n <= MAX_CACHE_LENGTH && !HAS_UNLIMITED_VAR;
-    let check_hash = n <= GLOBAL_HASH_DEDUPE_MAX_LVL;
+    let check_hash = n <= BUCKETED_HASH_DEDUPE_MAX_LVL;
     if check_conflict || check_hash {
         bucket.retain(|expr| {
             if check_conflict {
