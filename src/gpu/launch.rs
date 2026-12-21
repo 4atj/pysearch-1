@@ -335,7 +335,7 @@ impl GpuSearchContext {
         }
 
         let max_fanout = n_ops * if is_root { 1 } else { 2 };
-        let prune_by_hash = target_len + 3 <= MAX_LENGTH;
+        let prune_by_hash = target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL;
 
         let (mut l_pos, mut r_pos) = (0usize, 0usize);
         let mut cap_pairs = MAX_PAIRS_PER_BATCH;
@@ -783,7 +783,7 @@ impl GpuSearchContext {
         if fanout == 0 {
             return Ok(());
         }
-        let prune_by_hash = target_len + 3 <= MAX_LENGTH;
+        let prune_by_hash = target_len <= GLOBAL_HASH_DEDUPE_MAX_LVL;
         let flags = pack_kernel_flags(is_root, false, false, prune_by_hash, false, false);
         let dim = CubeDim::new_1d(BLOCK_SIZE as u32);
 
@@ -891,7 +891,7 @@ impl GpuSearchContext {
     // Grow-only lazy allocation of the dedupe scratch. Returns false (and
     // permanently disables dedupe on allocation failure) when the scratch
     // cannot be obtained; callers then keep the exact baseline contents.
-    fn ensure_dedupe_scratch(&mut self, count: usize) -> bool {
+    pub(super) fn ensure_dedupe_scratch(&mut self, count: usize) -> bool {
         // Table sized for the whole count via `dedupe_table_len_for`
         // (capped, see ops.rs); each slice uses its own effective
         // length (see dedupe_frontier_level).
@@ -915,9 +915,9 @@ impl GpuSearchContext {
                 }
             }
         }
-        if self.dedupe_keep_len < count {
-            self.d_dedupe_keep = self.dummy_num.clone();
-            self.dedupe_keep_len = 0;
+        if self.dedupe_slots_len < count {
+            self.d_dedupe_slots = self.dummy_num.clone();
+            self.dedupe_slots_len = 0;
             let _ = self.client.memory_cleanup();
             let client = self.client.clone();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -925,8 +925,8 @@ impl GpuSearchContext {
             }));
             match res {
                 Ok(h) => {
-                    self.d_dedupe_keep = h;
-                    self.dedupe_keep_len = count;
+                    self.d_dedupe_slots = h;
+                    self.dedupe_slots_len = count;
                 }
                 Err(_) => {
                     self.dedupe_enabled = false;
@@ -964,16 +964,20 @@ impl GpuSearchContext {
 
     // Device-side within-frontier dedupe at flush entry. Marks exact
     // semantic duplicates (output dims + masked meta + var_counts) in a
-    // device hash table, then compacts the survivors in place, chunk by
-    // chunk through fixed scratch, with one counter readback per chunk.
-    // Returns the new frontier count. No-op when disabled, below
-    // DEDUPE_MIN_COUNT items, or above DEDUPE_MAX_LVL.
+    // device hash table, keeping each key's highest-precedence owner
+    // (CPU add_to_cache dominance), then compacts the survivors in
+    // place, chunk by chunk through fixed scratch, with one counter
+    // readback per chunk. Returns the new frontier count. No-op when
+    // disabled, below DEDUPE_MIN_COUNT items, or above FRONTIER_DEDUPE_MAX_LVL.
     pub(super) fn dedupe_frontier_level(
         &mut self,
         lvl: usize,
         count: usize,
     ) -> Result<usize, String> {
-        if !self.dedupe_enabled || count < DEDUPE_MIN_COUNT || lvl > DEDUPE_MAX_LVL {
+        if lvl > FRONTIER_DEDUPE_MAX_LVL {
+            return Ok(count);
+        }
+        if !self.dedupe_enabled || count < DEDUPE_MIN_COUNT {
             return Ok(count);
         }
         if !self.ensure_dedupe_scratch(count) {
@@ -1032,8 +1036,10 @@ impl GpuSearchContext {
                     Self::buf::<Num>(&dims_h),
                     Self::buf::<u32>(&meta_h),
                     Self::buf::<u64>(&vc_h),
+                    trace_base,
+                    Self::buf::<u32>(&traces_h),
                     Self::buf::<u32>(&self.d_dedupe_table),
-                    Self::buf::<u32>(&self.d_dedupe_keep),
+                    Self::buf::<u32>(&self.d_dedupe_slots),
                 );
             }
 
@@ -1063,7 +1069,8 @@ impl GpuSearchContext {
                         Self::buf::<u32>(&meta_h),
                         Self::buf::<u64>(&vc_h),
                         Self::buf::<u32>(&traces_h),
-                        Self::buf::<u32>(&self.d_dedupe_keep),
+                        Self::buf::<u32>(&self.d_dedupe_slots),
+                        Self::buf::<u32>(&self.d_dedupe_table),
                         Self::buf::<Num>(&self.d_dedupe_chunk_dims),
                         Self::buf::<u32>(&self.d_dedupe_chunk_meta),
                         Self::buf::<u64>(&self.d_dedupe_chunk_vc),

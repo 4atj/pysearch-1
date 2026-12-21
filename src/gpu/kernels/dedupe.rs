@@ -1,25 +1,9 @@
 #![allow(unused_assignments)]
 
-//! Device-side within-frontier dedupe, run at flush entry before any
-//! kernel in that flush reads the level.
-//!
-//! Two items are duplicates iff they agree on:
-//! - all `GOAL_LEN` output dims,
-//! - meta with the op_idx bits masked out. Every device consumer of
-//!   op_idx is a parens gate (`op_idx < OP_INDEX_PARENS`); parens items
-//!   are exactly the prec-15 items (binary prec <= 13, unary prec = 12),
-//!   so the prec bits already in the key decide that gate,
-//! - var_counts, via `gpu_load_vc` (under `SINGLE_VAR` this is the byte
-//!   packed into meta).
-//!
-//! The first item to claim a key in the hash table is kept. Compaction
-//! is chunked per slice: copy survivors to fixed scratch (atomic
-//! counter), read the counter back on the host, store survivors over
-//! the deduped prefix. The store range never overlaps a later chunk's
-//! unread source (survivors so far <= items so far), and the cumulative
-//! destination is carried across slices by the host. A fresh table per
-//! slice means cross-slice duplicates are kept — the safe direction.
-//! Only u32 counters ever return to the host.
+//! Device-side within-frontier dedupe at flush entry. Duplicates share all output
+//! dims, var_counts, and meta key bits (op_idx/prec masked out). Keep the highest
+//! precedence (ties: meta then trace); mark records slots, chunked compaction keeps
+//! winners. Tables reset per slice, so cross-slice duplicates are kept.
 
 use cubecl::prelude::*;
 
@@ -46,18 +30,20 @@ pub fn k_dedupe_mark(
     dims: &[Num],
     meta_buf: &[u32],
     vc_buf: &[u64],
+    trace_base: usize,
+    frontier_traces: &[u32],
     table: &[Atomic<u32>],
-    keep: &mut [u32],
+    slots: &mut [u32],
 ) {
-    // `base` is the slice start (0 for a whole-batch dedupe); table
-    // slots store global owner indices (base+local+1) so verify reads
-    // hit the right frontier slot. keep[] is indexed globally too.
+    // `base` is the slice start; table/slots use global indices.
+    // `slots[]` records the key slot or DEDUPE_NO_SLOT on probe exhaustion.
     let mut local = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while local < count {
         let i = base + local;
         let meta = meta_buf[i];
-        let key_meta = meta & !(comptime!(META_OP_MASK));
+        let key_meta = meta & comptime!(META_DEDUPE_KEY_MASK);
+        let prec = meta_prec(meta);
         let vc = gpu_load_vc(meta, vc_buf, i);
         let mut arr = Array::<Num>::new(comptime!(GOAL_LEN));
         for d in 0usize..comptime!(GOAL_LEN) {
@@ -69,14 +55,12 @@ pub fn k_dedupe_mark(
                 ^ (vc * comptime!(DEDUPE_HASH_VC_MIX)),
         );
         let mut pos = (u32::cast_from(h) & table_mask) as usize;
-        // Default keep=1: only an exact-key owner found in the probe
-        // chain can drop this item, so probe exhaustion (ruled out at
-        // load <= 1/4) would degrade to baseline behaviour.
-        let mut keep_i = 1u32;
+        let mut slot = u32::cast_from(comptime!(DEDUPE_NO_SLOT));
         let mut done = false;
         let mut steps = 0usize;
         while !done {
             if steps > table_len {
+                // Probe exhaustion defaults to keep=1.
                 done = true;
             } else {
                 steps += 1usize;
@@ -86,28 +70,82 @@ pub fn k_dedupe_mark(
                 let old =
                     Atomic::compare_exchange_weak(&table[pos], 0u32, u32::cast_from(i) + 1u32);
                 if old == 0u32 {
-                    keep_i = 1u32;
+                    slot = u32::cast_from(pos);
                     done = true;
                 } else {
                     let owner = (old - 1u32) as usize;
-                    let mut same = owner == i;
-                    if !same {
-                        let ometa = meta_buf[owner];
-                        let okey = ometa & !(comptime!(META_OP_MASK));
-                        if okey == key_meta {
-                            let ovc = gpu_load_vc(ometa, vc_buf, owner);
-                            if ovc == vc {
-                                same = true;
-                                for d in 0usize..comptime!(GOAL_LEN) {
-                                    if same && dims[d * cap + owner] != arr[d] {
-                                        same = false;
-                                    }
-                                }
+                    let ometa = meta_buf[owner];
+                    let mut same = (ometa & comptime!(META_DEDUPE_KEY_MASK)) == key_meta;
+                    if same {
+                        let ovc = gpu_load_vc(ometa, vc_buf, owner);
+                        same = ovc == vc;
+                    }
+                    if same {
+                        for d in 0usize..comptime!(GOAL_LEN) {
+                            if same && dims[d * cap + owner] != arr[d] {
+                                same = false;
                             }
                         }
                     }
                     if same {
-                        keep_i = if owner == i { 1u32 } else { 0u32 };
+                        // Upgrade owner on higher precedence; ties keep lower index.
+                        let mut cur = old;
+                        let mut won = false;
+                        let mut resolved = false;
+                        while !resolved {
+                            let co = (cur - 1u32) as usize;
+                            let ometa = meta_buf[co];
+                            let oprec = meta_prec(ometa);
+                            let mut upgrade = prec > oprec;
+                            // Equal-prec tie-break: full meta, then trace (deterministic).
+                            if prec == oprec {
+                                let mut cmp = 0i32;
+                                if meta < ometa {
+                                    cmp = -1i32;
+                                } else if meta > ometa {
+                                    cmp = 1i32;
+                                } else {
+                                    let ti = (trace_base + i) * comptime!(TRACE_WORDS);
+                                    let to = (trace_base + co) * comptime!(TRACE_WORDS);
+                                    for w in 0usize..comptime!(TRACE_WORDS) {
+                                        if cmp == 0i32 {
+                                            let vi = frontier_traces[ti + w];
+                                            let vo = frontier_traces[to + w];
+                                            if vi < vo {
+                                                cmp = -1i32;
+                                            } else if vi > vo {
+                                                cmp = 1i32;
+                                            }
+                                        }
+                                    }
+                                }
+                                if cmp < 0i32 {
+                                    upgrade = true;
+                                }
+                            }
+                            if !upgrade {
+                                resolved = true;
+                            } else {
+                                let prev = Atomic::compare_exchange_weak(
+                                    &table[pos],
+                                    cur,
+                                    u32::cast_from(i) + 1u32,
+                                );
+                                if prev == cur {
+                                    won = true;
+                                    resolved = true;
+                                } else {
+                                    // Slot replaced concurrently; retry against new owner.
+                                    cur = prev;
+                                }
+                            }
+                        }
+                        // Losers skip the owner lookup during compaction.
+                        slot = if won {
+                            u32::cast_from(pos)
+                        } else {
+                            u32::cast_from(comptime!(DEDUPE_DROP))
+                        };
                         done = true;
                     } else {
                         pos = (pos + 1usize) & (table_mask as usize);
@@ -115,7 +153,7 @@ pub fn k_dedupe_mark(
                 }
             }
         }
-        keep[i] = keep_i;
+        slots[i] = slot;
         local += grid_stride;
     }
 }
@@ -130,7 +168,8 @@ pub fn k_dedupe_chunk_copy(
     meta_buf: &[u32],
     vc_buf: &[u64],
     traces: &[u32],
-    keep: &[u32],
+    slots: &[u32],
+    table: &[u32],
     chunk_dims: &mut [Num],
     chunk_meta: &mut [u32],
     chunk_vc: &mut [u64],
@@ -141,7 +180,15 @@ pub fn k_dedupe_chunk_copy(
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while local < chunk_len {
         let idx = chunk_start + local;
-        if keep[idx] != 0u32 {
+        let slot = slots[idx];
+        let keep = if slot == comptime!(DEDUPE_NO_SLOT) {
+            true
+        } else if slot == comptime!(DEDUPE_DROP) {
+            false
+        } else {
+            table[slot as usize] == u32::cast_from(idx) + 1u32
+        };
+        if keep {
             let dest = Atomic::fetch_add(&counter[0], 1u32) as usize;
             for d in 0usize..comptime!(GOAL_LEN) {
                 chunk_dims[d * comptime!(DEDUPE_CHUNK_ITEMS) + dest] = dims[d * cap + idx];

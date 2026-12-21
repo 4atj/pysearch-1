@@ -147,13 +147,14 @@ pub struct GpuSearchContext {
     d_cand_count: Handle,
     // Within-frontier dedupe scratch, allocated lazily (grow-only) by
     // `ensure_dedupe_scratch`: mark table (owner_idx+1 slots, 0 = empty),
-    // one keep flag per item, fixed-size compaction chunk buffers, and
-    // the single-word survivor counter read back per chunk.
+    // one key-slot index per item (DEDUPE_NO_SLOT if unclaimed) consumed
+    // during compaction, fixed-size compaction chunk buffers, and the
+    // single-word survivor counter read back per chunk.
     dedupe_enabled: bool,
     d_dedupe_table: Handle,
     dedupe_table_len: usize,
-    d_dedupe_keep: Handle,
-    dedupe_keep_len: usize,
+    d_dedupe_slots: Handle,
+    dedupe_slots_len: usize,
     d_dedupe_out: Handle,
     d_dedupe_chunk_dims: Handle,
     d_dedupe_chunk_meta: Handle,
@@ -212,7 +213,7 @@ impl GpuSearchContext {
             + self.d_match_count.size()
             + self.d_cand_count.size()
             + self.d_dedupe_table.size()
-            + self.d_dedupe_keep.size()
+            + self.d_dedupe_slots.size()
             + self.d_dedupe_out.size()
             + self.d_dedupe_chunk_dims.size()
             + self.d_dedupe_chunk_meta.size()
@@ -672,8 +673,8 @@ impl GpuSearchContext {
             dedupe_enabled,
             d_dedupe_table: dummy_num.clone(),
             dedupe_table_len: 0,
-            d_dedupe_keep: dummy_num.clone(),
-            dedupe_keep_len: 0,
+            d_dedupe_slots: dummy_num.clone(),
+            dedupe_slots_len: 0,
             d_dedupe_out: client.create_from_slice(u32::as_bytes(&[0u32])),
             d_dedupe_chunk_dims: dummy_num.clone(),
             d_dedupe_chunk_meta: dummy_num.clone(),
@@ -1162,7 +1163,7 @@ impl Drop for GpuSearchContext {
         self.d_global_hash = self.dummy_num.clone();
         self.d_matches = self.dummy_num.clone();
         self.d_dedupe_table = self.dummy_num.clone();
-        self.d_dedupe_keep = self.dummy_num.clone();
+        self.d_dedupe_slots = self.dummy_num.clone();
         self.d_dedupe_out = self.dummy_num.clone();
         self.d_dedupe_chunk_dims = self.dummy_num.clone();
         self.d_dedupe_chunk_meta = self.dummy_num.clone();

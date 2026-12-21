@@ -130,6 +130,10 @@ pub const GOAL: &[Num] = &[1, 2, 3, 4, 5, 6, 7, 8];
 pub const MAX_LENGTH: usize = 14;
 /// Recommended: `MAX_LENGTH - 5` for CPU, `MAX_LENGTH - 7` for GPU
 pub const MAX_CACHE_LENGTH: usize = 9;
+/// Highest frontier level deduplicated at flush entry (0 disables).
+pub const FRONTIER_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
+/// Highest target length pruned against the global cached-output hash (0 disables).
+pub const GLOBAL_HASH_DEDUPE_MAX_LVL: usize = MAX_LENGTH.saturating_sub(3);
 pub const MIN_MULTITHREAD_LENGTH: usize = MAX_CACHE_LENGTH + 1;
 pub const LITERALS: &[Num] = &[];
 /// If not 0, include all numbers in 1..=MAX_LITERAL in addition to LITERALS.
